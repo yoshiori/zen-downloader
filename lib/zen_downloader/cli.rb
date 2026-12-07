@@ -116,7 +116,40 @@ module ZenDownloader
       client&.quit
     end
 
+    desc "sync", "Download every finished chapter of the enrolled courses and mark the verified ones complete"
+    long_desc <<~DESC
+      Downloads videos, reference PDFs and exercises of each chapter whose progress
+      is "passed" and whose directory has no #{Sync::MARKER_FILENAME} yet, verifies
+      the files and writes the marker. Exits 1 when any chapter could not be completed.
+    DESC
+    option :output, aliases: "-o", desc: "Output directory"
+    option :parallel, aliases: "-p", type: :numeric, default: 6, desc: "Number of parallel downloads"
+    option :dry_run, type: :boolean, default: false, desc: "Only list the chapters that would be downloaded"
+    def sync
+      config = Config.new
+      client = Client.new(config)
+      output_dir = File.expand_path(options[:output] || config.download_dir)
+      download = lambda do |chapter|
+        download_fetched_chapter(client, chapter, output_dir, options[:parallel],
+                                 references: true, references_only: false, exercises: true)
+      end
+
+      report = Sync.new(client: client, output_dir: output_dir, download: download).run(dry_run: options[:dry_run])
+      exit 1 unless report.success?
+    rescue StandardError => e
+      # Per-chapter errors are handled inside Sync, so this is a failure before
+      # any chapter work: config, browser start, login or the course listing.
+      puts "Error: sync aborted before downloading anything: #{e.class}: #{e.message}"
+      puts SYNC_ABORT_HINT
+      exit 1
+    ensure
+      client&.quit
+    end
+
     default_task :version
+
+    SYNC_ABORT_HINT = "Check ~/.zen-downloader.yml (username, password, download_dir), that Chrome can start " \
+                      "and www.nnn.ed.nico is reachable; `zen-downloader login` tests the login on its own."
 
     private
 

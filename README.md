@@ -58,6 +58,41 @@ Confirmation exercises (確認テスト) and reports (確認レポート) are sa
 statement, choices, the user's submitted answer, correctness and any
 explanation that ZEN renders for review.
 
+## Sync finished chapters
+
+```bash
+bin/zen-downloader sync              # Download every finished chapter not yet synced
+bin/zen-downloader sync --dry-run    # Only list what would be downloaded
+bin/zen-downloader sync -o /path/to/dir -p 4
+```
+
+`sync` walks all enrolled courses and picks the chapters that ZEN reports as
+finished (chapter progress status `passed`: videos watched, tests and report
+done). Chapters still in progress are left alone. For each finished chapter
+it downloads videos, reference PDFs and exercises (always all three), then
+verifies that the download reported no problems and that every video
+(`NN_<title>.mp4`) and exercise (`NN_<title>.json`) file exists and is not
+empty. Only then does it write `.zen-complete.json` into the chapter
+directory, recording the course/chapter IDs and titles, the completion time
+and the number of videos and exercises. Chapters that already have this
+marker are skipped, so a chapter downloaded earlier without `sync` only gets
+verified and marked. Do not rename or move the marker: other tools rely on
+it to know a chapter is complete.
+
+The run ends with a summary:
+
+```
+Sync summary
+  completed: <course>/<chapter>
+  failed: <course>/<chapter> (<issue kinds, or error class and message>)
+  totals: completed=1 failed=1 already_complete=12 not_passed=3
+```
+
+Exit status is 0 when every finished chapter was completed (or there was
+nothing to do) and 1 when any chapter failed or the run could not start
+(config, login, course listing). A failed chapter gets no marker and is
+retried by the next run.
+
 ## Other Commands
 
 ```bash
