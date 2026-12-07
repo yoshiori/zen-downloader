@@ -176,23 +176,29 @@ module ZenDownloader
     # Returns a ChapterDownloadResult listing what was skipped or failed.
     def download_chapter(client, course_id, chapter_id, output_dir, parallel_count)
       chapter = client.fetch_chapter(course_id, chapter_id)
+      download_fetched_chapter(client, chapter, output_dir, parallel_count)
+    end
+
+    # The parts default to the download command's flags; sync passes its own.
+    def download_fetched_chapter(client, chapter, output_dir, parallel_count,
+                                 references: options[:references],
+                                 references_only: options[:references_only],
+                                 exercises: options[:exercises])
       result = ChapterDownloadResult.new(chapter_id: chapter.id, chapter_title: chapter.title)
 
-      # Create directory structure: output_dir/course_title/chapter_title
-      course_dir = File.join(output_dir, sanitize_filename(chapter.course_title))
-      chapter_dir = File.join(course_dir, sanitize_filename(chapter.title))
+      chapter_dir = OutputLayout.chapter_dir(output_dir, chapter.course_title, chapter.title)
       FileUtils.mkdir_p(chapter_dir)
 
       puts "Chapter: #{chapter.title}"
       puts "Output: #{chapter_dir}"
 
-      download_videos(client, chapter, chapter_dir, parallel_count, result) unless options[:references_only]
+      download_videos(client, chapter, chapter_dir, parallel_count, result) unless references_only
 
-      if options[:references] || options[:references_only]
-        download_references(client, course_id, chapter_id, chapter, chapter_dir, result)
+      if references || references_only
+        download_references(client, chapter.course_id, chapter.id, chapter, chapter_dir, result)
       end
 
-      download_exercises(client, chapter, chapter_dir, result) if options[:exercises]
+      download_exercises(client, chapter, chapter_dir, result) if exercises
       result
     end
 
@@ -218,7 +224,7 @@ module ZenDownloader
           next
         end
 
-        filename = format("%02d_%s.mp4", i + 1, sanitize_filename(section.title))
+        filename = OutputLayout.video_filename(i + 1, section.title)
         output_path = File.join(chapter_dir, filename)
 
         if File.exist?(output_path)
@@ -302,7 +308,7 @@ module ZenDownloader
     end
 
     def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures, result)
-      filename = reference_filename(index, section.title, ref_index, ref_count)
+      filename = OutputLayout.reference_filename(index, section.title, ref_index, ref_count)
       output_path = File.join(chapter_dir, filename)
 
       if File.exist?(output_path)
@@ -333,8 +339,7 @@ module ZenDownloader
       puts "Saving confirmation exercises as JSON..."
       sections.each_with_index do |section, i|
         label = "[#{i + 1}/#{sections.length}] #{section.title}"
-        title = truncate_bytes(sanitize_filename(section.title), MAX_TITLE_BYTES)
-        filename = format("%02d_%s.json", i + 1, title)
+        filename = OutputLayout.exercise_filename(i + 1, section.title)
         output_path = File.join(chapter_dir, filename)
 
         if File.exist?(output_path)
@@ -359,28 +364,7 @@ module ZenDownloader
       end
     end
 
-    # Filesystems cap names at 255 bytes; keep the title well under that,
-    # leaving room for the index prefix, suffix and extension.
-    MAX_TITLE_BYTES = 200
-
     LOCKED_SKIP_MESSAGE = "Not unlocked yet, skipping (finish the earlier sections first)..."
-
-    def reference_filename(index, title, ref_index, ref_count)
-      suffix = ref_count > 1 ? "_#{ref_index + 1}" : ""
-      title = truncate_bytes(sanitize_filename(title), MAX_TITLE_BYTES)
-      format("%02d_%s%s.pdf", index, title, suffix)
-    end
-
-    # Truncate to at most max_bytes without splitting a multibyte character.
-    def truncate_bytes(str, max_bytes)
-      return str if str.bytesize <= max_bytes
-
-      str.byteslice(0, max_bytes).scrub("")
-    end
-
-    def sanitize_filename(name)
-      name.gsub(/[\/\\:*?"<>|]/, "_").gsub(/\s+/, "_")
-    end
 
     # Returns the failed downloads as [{ task:, error: }].
     def download_parallel(tasks, parallel_count)

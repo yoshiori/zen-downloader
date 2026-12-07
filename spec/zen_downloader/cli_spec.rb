@@ -48,26 +48,6 @@ RSpec.describe ZenDownloader::CLI do
     end
   end
 
-  describe "#reference_filename (private)" do
-    it "builds an indexed, sanitized PDF name" do
-      name = cli.send(:reference_filename, 3, "数字で見る IT革命", 0, 1)
-      expect(name).to eq("03_数字で見る_IT革命.pdf")
-    end
-
-    it "appends a suffix when a section has multiple references" do
-      name = cli.send(:reference_filename, 1, "教材", 1, 2)
-      expect(name).to eq("01_教材_2.pdf")
-    end
-
-    it "truncates an over-long multibyte title without exceeding the byte limit or breaking encoding" do
-      name = cli.send(:reference_filename, 1, "あ" * 300, 0, 1)
-      expect(name.bytesize).to be <= 255
-      expect(name).to be_valid_encoding
-      expect(name).to start_with("01_")
-      expect(name).to end_with(".pdf")
-    end
-  end
-
   # Later sections of a chapter stay locked until the earlier ones are done;
   # one locked section must not abort the whole download.
   describe "locked sections" do
