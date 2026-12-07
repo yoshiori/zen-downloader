@@ -48,26 +48,6 @@ RSpec.describe ZenDownloader::CLI do
     end
   end
 
-  describe "#reference_filename (private)" do
-    it "builds an indexed, sanitized PDF name" do
-      name = cli.send(:reference_filename, 3, "数字で見る IT革命", 0, 1)
-      expect(name).to eq("03_数字で見る_IT革命.pdf")
-    end
-
-    it "appends a suffix when a section has multiple references" do
-      name = cli.send(:reference_filename, 1, "教材", 1, 2)
-      expect(name).to eq("01_教材_2.pdf")
-    end
-
-    it "truncates an over-long multibyte title without exceeding the byte limit or breaking encoding" do
-      name = cli.send(:reference_filename, 1, "あ" * 300, 0, 1)
-      expect(name.bytesize).to be <= 255
-      expect(name).to be_valid_encoding
-      expect(name).to start_with("01_")
-      expect(name).to end_with(".pdf")
-    end
-  end
-
   # Later sections of a chapter stay locked until the earlier ones are done;
   # one locked section must not abort the whole download.
   describe "locked sections" do
@@ -127,6 +107,42 @@ RSpec.describe ZenDownloader::CLI do
       expect(result.issues.map { |i| [i.kind, i.section_title] }).to eq([[:exercise_no_content, "Quiz"]])
     end
   end
+
+# A passed chapter's exercise the service has closed (content_available:
+# false) will never be served again, so it is skipped instead of failing.
+describe "exercises the service no longer serves" do
+  let(:client) { instance_double(ZenDownloader::Client) }
+  let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
+  let(:chapter) do
+    ZenDownloader::Chapter.new(
+      { "chapter" => { "id" => "ch", "title" => "Ch", "sections" => [
+        { "id" => "e1", "title" => "Quiz", "resource_type" => "exercise", "content_available" => false }
+      ] } },
+      "c"
+    )
+  end
+
+  before { allow(client).to receive(:fetch_exercise) }
+
+  it "skips it without opening the page and without an issue" do
+    Dir.mktmpdir do |dir|
+      expect { cli.send(:download_exercises, client, chapter, dir, result) }
+        .to output("Saving confirmation exercises as JSON...\n" \
+                   "[1/1] Quiz - No longer served by ZEN (content_available: false), skipping...\n").to_stdout
+      expect(Dir.children(dir)).to be_empty
+    end
+    expect(client).not_to have_received(:fetch_exercise)
+    expect(result).to be_complete
+  end
+
+  it "keeps an already saved file as before" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "01_Quiz.json"), "{}")
+      expect { cli.send(:download_exercises, client, chapter, dir, result) }
+        .to output(/01_Quiz.json already exists, skipping/).to_stdout
+    end
+  end
+end
 
   # Archived live lessons are downloaded like movies; their HLS URL comes from
   # the lesson API instead of the movie API.
@@ -295,6 +311,198 @@ RSpec.describe ZenDownloader::CLI do
       expect(returned).to be_a(ZenDownloader::ChapterDownloadResult)
       expect(returned.chapter_id).to eq("ch")
       expect(returned.issues.map(&:kind)).to eq([:locked])
+    end
+  end
+end
+
+RSpec.describe ZenDownloader::CLI, "#sync" do
+  let(:config) { instance_double(ZenDownloader::Config, download_dir: "/videos") }
+  let(:client) { instance_double(ZenDownloader::Client, quit: nil) }
+  let(:sync) { instance_double(ZenDownloader::Sync) }
+  let(:report) { instance_double(ZenDownloader::Sync::Report, success?: true) }
+
+  def cli(options = {})
+    described_class.new([], { parallel: 6, dry_run: false }.merge(options))
+  end
+
+  before do
+    allow(ZenDownloader::Config).to receive(:new).and_return(config)
+    allow(ZenDownloader::Client).to receive(:new).with(config).and_return(client)
+    allow(ZenDownloader::Sync).to receive(:new).and_return(sync)
+    allow(sync).to receive(:run).and_return(report)
+  end
+
+  def exit_status
+    yield
+    0
+  rescue SystemExit => e
+    e.status
+  end
+
+  it "exits 0 when every target was completed" do
+    expect(exit_status { cli.sync }).to eq(0)
+    expect(sync).to have_received(:run).with(dry_run: false)
+    expect(client).to have_received(:quit)
+  end
+
+  it "exits 1 when a target failed" do
+    allow(report).to receive(:success?).and_return(false)
+    expect(exit_status { cli.sync }).to eq(1)
+  end
+
+  it "passes --dry-run and the output directory through" do
+    expect(exit_status { cli(dry_run: true, output: "/tmp/zen").sync }).to eq(0)
+    expect(sync).to have_received(:run).with(dry_run: true)
+    expect(ZenDownloader::Sync).to have_received(:new).with(hash_including(client: client, output_dir: "/tmp/zen"))
+  end
+
+  it "downloads every part of a chapter regardless of the download flags" do
+    download = nil
+    allow(ZenDownloader::Sync).to receive(:new) { |**kwargs| download = kwargs[:download]; sync }
+    command = cli
+    exit_status { command.sync }
+
+    chapter = instance_double(ZenDownloader::Chapter)
+    allow(command).to receive(:download_fetched_chapter).and_return(:result)
+    expect(download.call(chapter)).to eq(:result)
+    expect(command).to have_received(:download_fetched_chapter)
+      .with(client, chapter, "/videos", 6, references: true, references_only: false, exercises: true)
+  end
+
+  it "aborts with the cause and a hint when the courses cannot be listed" do
+    allow(sync).to receive(:run).and_raise(Ferrum::TimeoutError)
+
+    status = nil
+    expect { status = exit_status { cli.sync } }
+      .to output(/Error: sync aborted.*Ferrum::TimeoutError.*\n.*zen-downloader login/).to_stdout
+    expect(status).to eq(1)
+    expect(client).to have_received(:quit)
+  end
+
+  it "aborts when the config is invalid" do
+    allow(ZenDownloader::Config).to receive(:new).and_raise(ZenDownloader::Error, "username is required in config")
+
+    status = nil
+    expect { status = exit_status { cli.sync } }.to output(/username is required in config/).to_stdout
+    expect(status).to eq(1)
+  end
+end
+
+# Identical materials are saved once per chapter. A re-run must keep it that
+# way even though the PDF that was kept is skipped as "already exists".
+RSpec.describe ZenDownloader::CLI, "reference deduplication across runs" do
+  let(:cli) { described_class.new }
+  let(:client) { instance_double(ZenDownloader::Client) }
+  let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
+  let(:rendered) { [] }
+  let(:signature_checks) { [] }
+  # URL => content; equal content means the same document.
+  let(:contents) { { "u1" => "doc", "u2" => "doc", "u3" => "doc" } }
+
+  let(:chapter) do
+    ZenDownloader::Chapter.new(
+      { "chapter" => { "id" => "ch", "title" => "Ch", "sections" => contents.keys.each_with_index.map do |_url, i|
+        { "id" => "m#{i + 1}", "title" => "Movie #{i + 1}", "resource_type" => "movie" }
+      end } },
+      "c", "Course"
+    )
+  end
+
+  before do
+    chapter.sections.zip(contents.keys).each do |section, url|
+      allow(client).to receive(:fetch_section_references).with("c", "ch", section)
+        .and_return([ZenDownloader::Reference.new(title: section.title, url: url)])
+    end
+    allow(client).to receive(:render_reference_to_pdf) do |reference, path, skip_signatures:|
+      signature = contents.fetch(reference.url)
+      next [:duplicate, signature] if skip_signatures.include?(signature)
+
+      rendered << File.basename(path)
+      File.write(path, "pdf")
+      [:html, signature]
+    end
+    allow(client).to receive(:reference_signature) do |reference|
+      signature_checks << reference.url
+      contents.fetch(reference.url)
+    end
+  end
+
+  def run_in(dir)
+    cli.send(:download_references, client, "c", "ch", chapter, dir, result)
+  end
+
+  it "saves a document shared by several sections once on the first run" do
+    Dir.mktmpdir do |dir|
+      expect { run_in(dir) }.to output(/Movie 2 - same material as an earlier section, skipping/).to_stdout
+      expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+    end
+    expect(signature_checks).to be_empty
+    expect(result).to be_complete
+  end
+
+  it "does not save the shared document again on a re-run" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+      expect { run_in(dir) }
+        .to output(/Checking 1 existing reference PDF.*Movie 2 - same material as an earlier section/m).to_stdout
+      expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+    end
+    expect(rendered).to be_empty
+    expect(signature_checks).to eq(["u1"])
+    expect(result).to be_complete
+  end
+
+  context "when every reference already has its own file" do
+    let(:contents) { { "u1" => "a", "u2" => "b" } }
+
+    it "opens no reference page" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+        File.write(File.join(dir, "02_Movie_2.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/02_Movie_2.pdf already exists, skipping/).to_stdout
+      end
+      expect(signature_checks).to be_empty
+      expect(rendered).to be_empty
+      expect(result).to be_complete
+    end
+  end
+
+  context "when a later reference is a new document" do
+    let(:contents) { { "u1" => "doc", "u2" => "doc", "u3" => "other" } }
+
+    it "renders and saves only the new one" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/Movie 3 - saved 03_Movie_3.pdf/).to_stdout
+        expect(Dir.children(dir).sort).to eq(["01_Movie_1.pdf", "03_Movie_3.pdf"])
+      end
+      expect(signature_checks).to eq(["u1"])
+      expect(result).to be_complete
+    end
+  end
+
+  # Without the kept PDF's signature a missing reference may be a duplicate
+  # or new; saving it could litter the folder, so nothing is rendered and the
+  # issues keep sync from marking the chapter until a later run succeeds.
+  context "when checking an existing PDF fails" do
+    before do
+      allow(client).to receive(:reference_signature).and_raise(Ferrum::TimeoutError)
+    end
+
+    it "records issues and renders nothing" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/Movie 1 - could not check 01_Movie_1.pdf.*Movie 2 - not saved/m).to_stdout
+        expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+      end
+      expect(rendered).to be_empty
+      expect(result.issues.map { |i| [i.kind, i.section_title] }).to eq([
+        [:reference_failed, "Movie 1"], [:reference_failed, "Movie 2"], [:reference_failed, "Movie 3"]
+      ])
     end
   end
 end

@@ -24,6 +24,7 @@ module ZenDownloader
     NETWORK_CHANGED_ERROR = "ERR_NETWORK_CHANGED"
     NAVIGATION_ATTEMPTS = 3
     NAVIGATION_RETRY_WAIT = 2
+    MY_COURSES_PAGE_SIZE = 20
 
     def initialize(config)
       @config = config
@@ -67,6 +68,24 @@ module ZenDownloader
     def fetch_page(url)
       ensure_logged_in
       get_page(url)
+    end
+
+    # Pages through the dashboard listing until total_course_count courses are
+    # collected; an empty page ends it early so a wrong total cannot loop forever.
+    def fetch_my_courses
+      ensure_logged_in
+
+      courses = []
+      loop do
+        data = fetch_api("/v3/dashboard/my_courses?service=zen_univ&limit=#{MY_COURSES_PAGE_SIZE}&offset=#{courses.length}")
+        services = data["services"] || []
+        page = services.flat_map { |service| service["courses"] || [] }
+        break if page.empty?
+
+        courses.concat(page.map { |c| EnrolledCourse.new(c) })
+        break if courses.length >= services.sum { |service| service["total_course_count"].to_i }
+      end
+      courses
     end
 
     def fetch_course(course_id)
@@ -192,18 +211,7 @@ module ZenDownloader
     # skipped (the same document is often linked from every section of a
     # chapter); the caller can collect signatures to dedupe across sections.
     def render_reference_to_pdf(reference, output_path, skip_signatures: [])
-      ensure_logged_in
-      start_browser
-
-      navigate(reference.url)
-      wait_for_page_load
-      scroll_to_load_lazy_content
-
-      info = collect_reference_page_info
-      signature = ReferenceRenderer.content_signature(
-        images: info["images"],
-        text_length: info["textLength"]
-      )
+      info, signature = open_reference_page(reference)
       return [:duplicate, signature] if skip_signatures.include?(signature)
 
       type = ReferenceRenderer.detect_type(
@@ -220,6 +228,12 @@ module ZenDownloader
       end
 
       [type, signature]
+    end
+
+    # The content signature render_reference_to_pdf would compute, without
+    # writing anything: lets a re-run learn what an already saved PDF holds.
+    def reference_signature(reference)
+      open_reference_page(reference).last
     end
 
     def logged_in?
@@ -404,6 +418,23 @@ module ZenDownloader
 
     # Snapshot the rendered reference page: its asset URLs, the private slide
     # images (with natural dimensions), and how much body text it carries.
+    # Returns [page_info, content_signature] once the lazy content is loaded.
+    def open_reference_page(reference)
+      ensure_logged_in
+      start_browser
+
+      navigate(reference.url)
+      wait_for_page_load
+      scroll_to_load_lazy_content
+
+      info = collect_reference_page_info
+      signature = ReferenceRenderer.content_signature(
+        images: info["images"],
+        text_length: info["textLength"]
+      )
+      [info, signature]
+    end
+
     def collect_reference_page_info
       @browser.evaluate(<<~JS)
         (() => ({
@@ -535,6 +566,37 @@ module ZenDownloader
   end
 
   class ChapterInfo
+    attr_reader :id, :title, :progress
+
+    def initialize(data)
+      @id = data["id"]
+      @title = data["title"]
+      @progress = ChapterProgress.new(data["progress"])
+    end
+  end
+
+  # The learner's progress through a chapter, as listed in the course.
+  class ChapterProgress
+    # Only "passed" has been observed to mean finished (videos watched, tests
+    # and report done); unfinished chapters report "ready".
+    PASSED_STATUS = "passed"
+
+    attr_reader :status, :passed_count, :total_count
+
+    def initialize(data)
+      data ||= {}
+      @status = data["status"]
+      @passed_count = data["passed_count"]
+      @total_count = data["total_count"]
+    end
+
+    def passed?
+      @status == PASSED_STATUS
+    end
+  end
+
+  # A course the user is enrolled in, from the dashboard listing.
+  class EnrolledCourse
     attr_reader :id, :title
 
     def initialize(data)
@@ -588,6 +650,12 @@ module ZenDownloader
       @length = data["length"]
       @content_url = data["content_url"]
       @broadcast_status = data["broadcast_status"]
+      @content_available = data["content_available"]
+    end
+
+    # Only an explicit false counts: older API payloads omit the key.
+    def content_unavailable?
+      @content_available == false
     end
 
     def movie?

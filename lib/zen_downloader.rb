@@ -4,7 +4,9 @@ require_relative "zen_downloader/version"
 require_relative "zen_downloader/config"
 require_relative "zen_downloader/reference_renderer"
 require_relative "zen_downloader/client"
+require_relative "zen_downloader/output_layout"
 require_relative "zen_downloader/chapter_download_result"
+require_relative "zen_downloader/sync"
 require_relative "zen_downloader/cli"
 
 module ZenDownloader
