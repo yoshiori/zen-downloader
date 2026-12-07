@@ -147,6 +147,129 @@ RSpec.describe ZenDownloader::HlsPlaylist do
     end
   end
 
+  describe "trimming a media playlist" do
+    let(:text) do
+      <<~M3U8
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:3
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXT-X-MAP:URI="init.mp4"
+        #EXTINF:3.0,
+        seg-0.ts
+        #EXTINF:3.0,
+        seg-1.ts
+        #EXT-X-DISCONTINUITY
+        #EXT-X-PROGRAM-DATE-TIME:2026-05-01T10:00:06Z
+        #EXTINF:3.0,title
+        seg-2.ts
+        #EXTINF:1.5,
+        seg-3.ts
+        #EXT-X-ENDLIST
+      M3U8
+    end
+    let(:playlist) { described_class.parse(text, base_url) }
+
+    def local_names(playlist)
+      playlist.resources.map(&:local_name)
+    end
+
+    it "knows its total duration from #EXTINF" do
+      expect(playlist.duration).to eq(10.5)
+    end
+
+    it "sums fractional durations exactly" do
+      text = "#EXTM3U\n" + ("#EXTINF:0.1,\nseg.ts\n" * 3) + "#EXT-X-ENDLIST\n"
+      expect(described_class.parse(text, base_url).drop_leading(0.2).duration).to eq(0.1)
+    end
+
+    it "keeps #EXT-X-DISCONTINUITY-SEQUENCE as a header tag" do
+      text = "#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:1,\na.ts\n#EXTINF:1,\nb.ts\n#EXT-X-ENDLIST\n"
+      expect(described_class.parse(text, base_url).drop_leading(1).to_local)
+        .to eq("#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:1,\nsegment_000001.ts\n#EXT-X-ENDLIST\n")
+    end
+
+    describe "#keep_segments" do
+      it "keeps only the chosen segments, the init map and the header and end tags" do
+        kept = playlist.keep_segments(1..2)
+        expect(local_names(kept)).to eq(%w[init_0.mp4 segment_000001.ts segment_000002.ts])
+        expect(kept.resources.map(&:url)).to include("https://cdn.example.com/vod/abc/seg-2.ts")
+        expect(kept.to_local).to eq(<<~M3U8)
+          #EXTM3U
+          #EXT-X-VERSION:3
+          #EXT-X-TARGETDURATION:3
+          #EXT-X-MEDIA-SEQUENCE:0
+          #EXT-X-MAP:URI="init_0.mp4"
+          #EXTINF:3.0,
+          segment_000001.ts
+          #EXT-X-DISCONTINUITY
+          #EXT-X-PROGRAM-DATE-TIME:2026-05-01T10:00:06Z
+          #EXTINF:3.0,title
+          segment_000002.ts
+          #EXT-X-ENDLIST
+        M3U8
+        expect(kept.duration).to eq(6.0)
+      end
+
+      it "drops the per-segment tags of a dropped segment" do
+        kept = playlist.keep_segments(3..3)
+        expect(kept.to_local).not_to include("DISCONTINUITY")
+        expect(kept.to_local).not_to include("PROGRAM-DATE-TIME")
+      end
+
+      it "counts positions in the already trimmed playlist" do
+        expect(local_names(playlist.keep_segments(1..).keep_segments(0..0))).to eq(%w[init_0.mp4 segment_000001.ts])
+      end
+
+      it "leaves the original playlist unchanged" do
+        playlist.keep_segments(0..0)
+        expect(local_names(playlist).size).to eq(5)
+        expect(playlist.duration).to eq(10.5)
+      end
+    end
+
+    describe "#drop_leading" do
+      it "drops the segments that end within the given seconds" do
+        expect(local_names(playlist.drop_leading(6))).to eq(%w[init_0.mp4 segment_000002.ts segment_000003.ts])
+      end
+
+      it "keeps a segment that is only partly within the given seconds" do
+        expect(local_names(playlist.drop_leading(5.9))).to eq(%w[init_0.mp4 segment_000001.ts segment_000002.ts
+                                                                  segment_000003.ts])
+      end
+
+      it "drops nothing for 0 seconds" do
+        expect(playlist.drop_leading(0).to_local).to eq(playlist.to_local)
+      end
+
+      it "drops nothing when every segment would be dropped" do
+        expect(playlist.drop_leading(10.5).to_local).to eq(playlist.to_local)
+        expect(playlist.drop_leading(600).duration).to eq(10.5)
+      end
+    end
+
+    describe "#keep_starting_before" do
+      it "keeps the segments that start before the given second" do
+        expect(local_names(playlist.keep_starting_before(6.5)))
+          .to eq(%w[init_0.mp4 segment_000000.ts segment_000001.ts segment_000002.ts])
+        expect(local_names(playlist.keep_starting_before(6))).to eq(%w[init_0.mp4 segment_000000.ts segment_000001.ts])
+      end
+
+      it "keeps everything when the second is past the last segment start" do
+        expect(playlist.keep_starting_before(100).to_local).to eq(playlist.to_local)
+      end
+
+      it "keeps everything rather than nothing" do
+        expect(playlist.keep_starting_before(0).duration).to eq(10.5)
+      end
+
+      it "counts time from the start of an already head-trimmed playlist" do
+        expect(local_names(playlist.drop_leading(3).keep_starting_before(3)))
+          .to eq(%w[init_0.mp4 segment_000001.ts])
+      end
+    end
+  end
+
   describe "#unsupported_reason of a media playlist" do
     def reason(text)
       described_class.parse(text, base_url).unsupported_reason

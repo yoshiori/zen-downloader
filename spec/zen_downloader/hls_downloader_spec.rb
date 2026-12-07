@@ -245,4 +245,209 @@ RSpec.describe ZenDownloader::HlsDownloader do
         .to raise_error(ZenDownloader::Error, /ffmpeg failed.*exit code: 1/)
     end
   end
+
+  describe ZenDownloader::HlsDownloader::FfmpegSilenceDetector do
+    let(:detector) { described_class.new }
+
+    it "decodes only the audio of the local playlist through silencedetect, discarding the output" do
+      expect(detector.command("/t/local.m3u8")).to eq([
+                                                         "ffmpeg", "-hide_banner", "-nostats",
+                                                         "-loglevel", "info",
+                                                         "-protocol_whitelist", "file",
+                                                         "-allowed_extensions", "ALL",
+                                                         "-i", "/t/local.m3u8",
+                                                         "-vn",
+                                                         "-af", "silencedetect=noise=-50dB:d=10",
+                                                         "-f", "null", "-"
+                                                       ])
+    end
+
+    it "returns the silences ffmpeg printed" do
+      allow(Open3).to receive(:capture3)
+        .and_return(["", "[silencedetect @ 0x1] silence_start: 12.5\n", instance_double(Process::Status, success?: true)])
+      expect(detector.call("/t/local.m3u8")).to eq([described_class::Silence.new(12.5, nil)])
+      expect(Open3).to have_received(:capture3).with(*detector.command("/t/local.m3u8"))
+    end
+
+    it "raises ZenDownloader::Error when ffmpeg exits non-zero" do
+      allow(Open3).to receive(:capture3)
+        .and_return(["", "boom\n", instance_double(Process::Status, success?: false, exitstatus: 1)])
+      expect { detector.call("/t/local.m3u8") }.to raise_error(ZenDownloader::Error, /exit code: 1.*boom/m)
+    end
+
+    describe ".parse" do
+      it "pairs each silence_start with the following silence_end" do
+        stderr = <<~LOG
+          Input #0, hls, from 'local.m3u8':
+          [silencedetect @ 0x55d0c0] silence_start: -0.0213
+          [silencedetect @ 0x55d0c0] silence_end: 600.02 | silence_duration: 600.0413
+          [silencedetect @ 0x55d0c0] silence_start: 3120.5
+          [silencedetect @ 0x55d0c0] silence_end: 3285.5 | silence_duration: 165
+          [silencedetect @ 0x55d0c0] silence_start: 6083.2
+          [silencedetect @ 0x55d0c0] silence_end: 6240 | silence_duration: 156.8
+          size=N/A time=01:44:00.00 bitrate=N/A speed= 512x
+        LOG
+        expect(described_class.parse(stderr).map(&:to_a)).to eq([[-0.0213, 600.02], [3120.5, 3285.5], [6083.2, 6240.0]])
+      end
+
+      it "leaves the end open for a silence that runs to the end of the input" do
+        stderr = "[silencedetect @ 0x1] silence_start: 6083.2\n"
+        expect(described_class.parse(stderr).map(&:to_a)).to eq([[6083.2, nil]])
+      end
+
+      it "returns no silences for output without silencedetect lines" do
+        expect(described_class.parse("Input #0, hls\n")).to eq([])
+      end
+
+      it "raises ZenDownloader::Error for a silence_end without a silence_start" do
+        expect { described_class.parse("[silencedetect @ 0x1] silence_end: 5 | silence_duration: 5\n") }
+          .to raise_error(ZenDownloader::Error, /silence_end/)
+      end
+
+      it "raises ZenDownloader::Error for two silence_start lines in a row" do
+        stderr = "[silencedetect @ 0x1] silence_start: 1\n[silencedetect @ 0x1] silence_start: 2\n"
+        expect { described_class.parse(stderr) }.to raise_error(ZenDownloader::Error, /silence_start/)
+      end
+
+      it "raises ZenDownloader::Error for a value that is not a number" do
+        expect { described_class.parse("[silencedetect @ 0x1] silence_start: nan\n") }
+          .to raise_error(ZenDownloader::Error, /nan/)
+      end
+    end
+  end
+
+  describe "trimming lesson silence" do
+    # 8 segments of 10 s: seg-0..seg-7 at 0, 10, ..., 70 s.
+    let(:lesson_media) do
+      "#EXTM3U\n#EXT-X-TARGETDURATION:10\n" +
+        8.times.map { |i| "#EXTINF:10.0,\nseg-#{i}.ts\n" }.join +
+        "#EXT-X-ENDLIST\n"
+    end
+    let(:detected) { [] }
+    let(:detector_calls) { [] }
+    # Stands in for ffmpeg silencedetect: records the playlist it was given.
+    let(:detector) do
+      lambda do |playlist_path|
+        detector_calls << File.read(playlist_path)
+        detected
+      end
+    end
+    let(:trimming_downloader) do
+      described_class.new(pool: pool, http: quiet_http.call, remuxer: remuxer, silence_detector: detector,
+                          tmp_root: tmp_root)
+    end
+    let(:silence) { ZenDownloader::HlsDownloader::FfmpegSilenceDetector::Silence }
+
+    def trim(head_seconds: 20, trailing_silence: true)
+      described_class::Trim.new(head_seconds: head_seconds, trailing_silence: trailing_silence)
+    end
+
+    def remuxed_segments
+      remux_calls.first[:playlist].lines.map(&:chomp).grep(/\Asegment_/)
+    end
+
+    before do
+      stub_request(:get, media_url).to_return(body: lesson_media)
+      stub_request(:get, %r{/720p/seg-\d+\.ts}).to_return { |request| { body: request.uri.path[/seg-\d+/] } }
+    end
+
+    it "downloads movies exactly as before: no detection and no result" do
+      result = trimming_downloader.download(media_url, output_path)
+      expect(result).to be_nil
+      expect(detector_calls).to be_empty
+      expect(remuxed_segments.size).to eq(8)
+    end
+
+    it "never fetches the segments inside the lead-in" do
+      trimming_downloader.download(media_url, output_path, trim: trim(trailing_silence: false))
+      expect(a_request(:get, %r{/seg-[01]\.ts})).not_to have_been_made
+      expect(remuxed_segments.first).to eq("segment_000002.ts")
+      expect(remuxed_segments.size).to eq(6)
+    end
+
+    it "reports progress over the segments actually fetched" do
+      progress = []
+      trimming_downloader.download(media_url, output_path, trim: trim(trailing_silence: false)) { |f| progress << f }
+      expect(progress).to eq((1..6).map { |done| done.fdiv(6) } + [1.0])
+    end
+
+    it "cuts the segments after a silence that runs to the end, keeping a short margin" do
+      detected.replace([silence.new(5.0, 12.0), silence.new(38.5, 60.0)])
+      result = trimming_downloader.download(media_url, output_path, trim: trim)
+
+      expect(detector_calls.first.lines.map(&:chomp).grep(/\Asegment_/).first).to eq("segment_000002.ts")
+      expect(remuxed_segments).to eq(%w[segment_000002.ts segment_000003.ts segment_000004.ts segment_000005.ts
+                                        segment_000006.ts])
+      expect(remux_calls.first[:playlist]).to end_with("#EXT-X-ENDLIST\n")
+      expect(result.summary).to eq("trimmed 20 s of lead-in and 10 s of trailing silence")
+      expect(File.read(output_path)).to eq("MP4")
+    end
+
+    it "treats a silence without an end as running to the end" do
+      detected.replace([silence.new(38.5, nil)])
+      result = trimming_downloader.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(5)
+      expect(result.tail_seconds).to eq(10)
+    end
+
+    it "accepts a silence end slightly before the playlist's nominal end" do
+      detected.replace([silence.new(38.5, 59.0)])
+      trimming_downloader.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(5)
+    end
+
+    it "leaves a silence in the middle (a break) alone" do
+      detected.replace([silence.new(10.0, 30.0)])
+      result = trimming_downloader.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(6)
+      expect(result.summary).to eq("trimmed 20 s of lead-in")
+    end
+
+    it "ignores a trailing silence shorter than the minimum" do
+      detected.replace([silence.new(52.0, 60.0)])
+      trimming_downloader.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(6)
+    end
+
+    it "keeps everything and warns when the cut would leave less than half of the video" do
+      detected.replace([silence.new(20.0, 60.0)])
+      result = trimming_downloader.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(6)
+      expect(result.tail_seconds).to eq(0)
+      expect(result.summary).to match(/\Atrimmed 20 s of lead-in; warning: .*20 s of 60 s.*more than half/)
+    end
+
+    it "still saves the video, uncut at the end, when the detection fails" do
+      failing = described_class.new(pool: pool, http: quiet_http.call, remuxer: remuxer, tmp_root: tmp_root,
+                                    silence_detector: ->(_) { raise ZenDownloader::Error, "ffmpeg exit code: 1" })
+      result = failing.download(media_url, output_path, trim: trim)
+      expect(remuxed_segments.size).to eq(6)
+      expect(File.read(output_path)).to eq("MP4")
+      expect(result.summary).to match(/warning: silence detection failed.*ffmpeg exit code: 1/)
+    end
+
+    it "does not run the detection when only the lead-in is trimmed" do
+      trimming_downloader.download(media_url, output_path, trim: trim(trailing_silence: false))
+      expect(detector_calls).to be_empty
+    end
+
+    it "keeps the whole start when the offset is 0" do
+      detected.replace([silence.new(58.5, nil)])
+      result = trimming_downloader.download(media_url, output_path, trim: trim(head_seconds: 0))
+      expect(remuxed_segments.first).to eq("segment_000000.ts")
+      expect(remuxed_segments.size).to eq(7)
+      expect(result.summary).to eq("trimmed 10 s of trailing silence")
+    end
+  end
+
+  describe ZenDownloader::HlsDownloader::TrimResult do
+    it "says when nothing was trimmed" do
+      expect(described_class.new(head_seconds: 0, tail_seconds: 0, warning: nil).summary).to eq("nothing trimmed")
+    end
+
+    it "rounds to whole seconds" do
+      expect(described_class.new(head_seconds: 600.0, tail_seconds: 152.6, warning: nil).summary)
+        .to eq("trimmed 600 s of lead-in and 153 s of trailing silence")
+    end
+  end
 end

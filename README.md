@@ -41,6 +41,9 @@ download_dir: ~/Videos/ZEN
 
 # Confirmation exercises / reports as JSON
 ./dl --no-exercises https://...     # Skip the exercise/report JSON dump
+
+# Live lesson archives
+./dl --no-trim-lessons https://...  # Keep the silent lead-in and trailing silence
 ```
 
 Videos are saved as `NN_<title>.mp4`. The video segments (HLS) are
@@ -56,6 +59,21 @@ next run tries it again.
 
 Live lessons (ライブ授業) are downloaded from their archive once it is
 published; a lesson that has no archive yet is skipped with a message and picked up by a later run.
+
+Lesson archives are recorded with dead air around the lecture: about 10
+minutes of silence before it and a few minutes after it. By default both
+are cut while downloading, without re-encoding (cuts fall on the 3-second
+segment boundaries). The lead-in ends at the archive's start offset from
+the lesson API, where the official player starts, and is not downloaded
+at all. The end is found with ffmpeg's `silencedetect`: a silence of at
+least 10 seconds that runs to the end of the recording is cut, keeping 2
+seconds after it starts. Silences in the middle (breaks) are kept. If the
+detection fails, or the silence would cover more than half the video,
+the end is kept and a warning is printed. After the downloads a line per
+lesson says what was cut. `--no-trim-lessons` (for both `download` and
+`sync`) keeps the whole recording; on-demand videos are never trimmed,
+and neither are lessons that fall back to the direct ffmpeg download.
+Videos already on disk are not changed.
 
 Reference materials (handouts/slides) are downloaded as PDF by default,
 alongside the videos. Slide-deck references become one slide per page;
@@ -75,6 +93,7 @@ explanation that ZEN renders for review.
 bin/zen-downloader sync              # Download every finished chapter not yet synced
 bin/zen-downloader sync --dry-run    # Only list what would be downloaded
 bin/zen-downloader sync -o /path/to/dir -p 4
+bin/zen-downloader sync --no-trim-lessons    # Keep the whole lesson recordings
 ```
 
 `sync` walks all enrolled courses and picks the chapters that ZEN reports as

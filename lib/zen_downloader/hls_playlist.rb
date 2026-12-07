@@ -77,27 +77,34 @@ module ZenDownloader
     class MediaPlaylist
       # One file to fetch: an init segment (#EXT-X-MAP) or a media segment.
       Resource = Struct.new(:url, :local_name)
+      # A resource or local playlist line, with the index of the media
+      # segment it belongs to, or nil when it is kept whatever is trimmed.
+      Owned = Struct.new(:segment, :value)
 
       SEGMENT_NAME_FORMAT = "segment_%06d%s"
       INIT_NAME_FORMAT = "init_%d%s"
       DEFAULT_EXTENSION = ".ts"
       SAFE_EXTENSION = /\A\.[A-Za-z0-9]{1,5}\z/
       MAP_TAG = "#EXT-X-MAP:"
-
-      attr_reader :resources
+      EXTINF_TAG = "#EXTINF:"
+      # Tags that apply to the next segment only, so they go with it when the
+      # segment is trimmed. Every other tag (header, #EXT-X-MAP, #EXT-X-ENDLIST)
+      # is kept.
+      SEGMENT_TAG = /\A#(EXTINF:|EXT-X-BYTERANGE|EXT-X-DISCONTINUITY\s*\z|EXT-X-PROGRAM-DATE-TIME:|EXT-X-GAP|EXT-X-BITRATE:)/
 
       def initialize(lines, url, reason = nil)
-        @lines = lines
         @url = url
         @reason = reason
-        @resources = []
-        @local_lines = []
+        @owned_resources = []
+        @owned_lines = []
+        @durations = []
+        @pending_duration = nil
         @encryption = nil
         @byte_range = false
         @ended = false
-        @segment_count = 0
         @map_count = 0
         lines.each { |line| read_line(line) }
+        restrict_to((0...segment_count).to_a)
       end
 
       def master?
@@ -110,36 +117,95 @@ module ZenDownloader
         return "segments are encrypted (#EXT-X-KEY METHOD=#{@encryption})" if @encryption
         return "segments use #EXT-X-BYTERANGE" if @byte_range
         return "the playlist has no #EXT-X-ENDLIST (live or unfinished)" unless @ended
-        return "the playlist has no segments" if @segment_count.zero?
+        return "the playlist has no segments" if segment_count.zero?
 
         nil
       end
 
+      def resources
+        @owned_resources.select { |owned| kept?(owned) }.map(&:value)
+      end
+
       # The same playlist with every URI replaced by its local file name.
       def to_local
-        @local_lines.map { |line| "#{line}\n" }.join
+        @owned_lines.select { |owned| kept?(owned) }.map { |owned| "#{owned.value}\n" }.join
+      end
+
+      # Seconds, from #EXTINF, of the segments kept.
+      def duration
+        kept_durations.sum.to_f
+      end
+
+      # A copy keeping only the segments at these positions of this playlist.
+      def keep_segments(range)
+        dup.tap { |copy| copy.restrict_to(@kept[range] || []) }
+      end
+
+      # A copy without the leading segments that end within the first
+      # `seconds`. Drops nothing rather than every segment.
+      def drop_leading(seconds)
+        count = segment_ends.count { |ends_at| ends_at <= seconds }
+        count == @kept.size ? self : keep_segments(count..)
+      end
+
+      # A copy without the segments that start at or after `seconds` from the
+      # start of this playlist. Keeps everything rather than nothing.
+      def keep_starting_before(seconds)
+        count = segment_starts.count { |starts_at| starts_at < seconds }
+        count.zero? ? self : keep_segments(0...count)
+      end
+
+      protected
+
+      def restrict_to(segment_indices)
+        @kept = segment_indices
+        @kept_set = segment_indices.to_set
       end
 
       private
 
+      def segment_count
+        @durations.size
+      end
+
+      def kept?(owned)
+        owned.segment.nil? || @kept_set.include?(owned.segment)
+      end
+
+      def kept_durations
+        @kept.map { |index| @durations[index] }
+      end
+
+      def segment_ends
+        total = 0
+        kept_durations.map { |seconds| total += seconds }
+      end
+
+      def segment_starts
+        [0, *segment_ends[0...-1]]
+      end
+
       def read_line(line)
         if line.start_with?(MAP_TAG)
-          @local_lines << add_map(line)
+          @owned_lines << Owned.new(nil, add_map(line))
           return
         end
 
         if HlsPlaylist.uri_line?(line)
-          @local_lines << add_resource(SEGMENT_NAME_FORMAT, @segment_count, line.strip)
-          @segment_count += 1
+          @owned_lines << Owned.new(segment_count, add_resource(SEGMENT_NAME_FORMAT, segment_count, line.strip))
+          @durations << (@pending_duration || 0)
+          @pending_duration = nil
           return
         end
 
         note_tag(line)
-        @local_lines << line
+        @owned_lines << Owned.new(line.match?(SEGMENT_TAG) ? segment_count : nil, line)
       end
 
       def note_tag(line)
-        if line.start_with?("#EXT-X-KEY:")
+        if line.start_with?(EXTINF_TAG)
+          @pending_duration = parse_duration(line)
+        elsif line.start_with?("#EXT-X-KEY:")
           method = HlsPlaylist.attributes(line)["METHOD"]
           @encryption ||= method unless method == "NONE"
         elsif line.start_with?("#EXT-X-BYTERANGE")
@@ -149,19 +215,25 @@ module ZenDownloader
         end
       end
 
+      # Rational, so that summing thousands of segments stays exact.
+      def parse_duration(line)
+        value = line.delete_prefix(EXTINF_TAG).split(",", 2).first.to_s.strip
+        Rational(value, exception: false) || 0
+      end
+
       def add_map(line)
         uri = HlsPlaylist.attributes(line)["URI"]
         return line unless uri
 
-        local_name = add_resource(INIT_NAME_FORMAT, @map_count, uri)
+        local_name = add_resource(INIT_NAME_FORMAT, @map_count, uri, segment: nil)
         @map_count += 1
         line.sub(%(URI="#{uri}"), %(URI="#{local_name}"))
       end
 
-      def add_resource(format, index, uri)
+      def add_resource(format, index, uri, segment: index)
         absolute = URI.join(@url, uri).to_s
         local_name = format(format, index, extension(absolute))
-        @resources << Resource.new(absolute, local_name)
+        @owned_resources << Owned.new(segment, Resource.new(absolute, local_name))
         local_name
       end
 

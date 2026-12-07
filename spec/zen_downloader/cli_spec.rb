@@ -46,6 +46,11 @@ RSpec.describe ZenDownloader::CLI do
     it "saves confirmation exercises by default (opt-out via --no-exercises)" do
       expect(download_options[:exercises].default).to be(true)
     end
+
+    it "trims lesson silence by default (opt-out via --no-trim-lessons) in download and sync" do
+      expect(download_options[:trim_lessons].default).to be(true)
+      expect(described_class.commands["sync"].options[:trim_lessons].default).to be(true)
+    end
   end
 
   # Later sections of a chapter stay locked until the earlier ones are done;
@@ -155,18 +160,48 @@ end
     end
 
     def lesson(hls_url:, broadcast_status: "archive", length: 5400)
-      instance_double(ZenDownloader::Lesson, hls_url: hls_url, broadcast_status: broadcast_status, length: length)
+      instance_double(ZenDownloader::Lesson, hls_url: hls_url, broadcast_status: broadcast_status, length: length,
+                                             start_offset: 600)
     end
 
     def movie(hls_url:, length: 60)
       instance_double(ZenDownloader::MovieInfo, hls_url: hls_url, length: length)
     end
 
-    def queued_tasks(chapter, dir)
+    def queued_tasks(chapter, dir, **options)
       tasks = nil
       allow(cli).to receive(:download_parallel) { |t, _| tasks = t; [] }
-      cli.send(:download_videos, client, chapter, dir, 1, result)
+      cli.send(:download_videos, client, chapter, dir, 1, result, **options)
       tasks
+    end
+
+    describe "lesson trimming" do
+      let(:chapter) do
+        chapter_with(
+          { "id" => "m1", "title" => "Movie", "resource_type" => "movie" },
+          { "id" => "l1", "title" => "Lesson", "resource_type" => "lesson", "broadcast_status" => "archive" }
+        )
+      end
+
+      before do
+        allow(client).to receive(:fetch_movie_info).and_return(movie(hls_url: "https://x/m.m3u8"))
+        allow(client).to receive(:fetch_lesson).and_return(lesson(hls_url: "https://x/l.m3u8"))
+      end
+
+      it "trims the lesson from its start offset and its trailing silence, and leaves the movie alone" do
+        tasks = nil
+        Dir.mktmpdir { |dir| expect { tasks = queued_tasks(chapter, dir) }.to output.to_stdout }
+        expect(tasks.map { |t| t[:trim] }).to eq([
+          nil,
+          ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, trailing_silence: true)
+        ])
+      end
+
+      it "trims nothing with --no-trim-lessons" do
+        tasks = nil
+        Dir.mktmpdir { |dir| expect { tasks = queued_tasks(chapter, dir, trim_lessons: false) }.to output.to_stdout }
+        expect(tasks.map { |t| t[:trim] }).to eq([nil, nil])
+      end
     end
 
     it "downloads an archived lesson from the lesson API, numbered among the chapter's videos" do
@@ -366,7 +401,20 @@ RSpec.describe ZenDownloader::CLI, "#sync" do
     allow(command).to receive(:download_fetched_chapter).and_return(:result)
     expect(download.call(chapter)).to eq(:result)
     expect(command).to have_received(:download_fetched_chapter)
-      .with(client, chapter, "/videos", 6, references: true, references_only: false, exercises: true)
+      .with(client, chapter, "/videos", 6, references: true, references_only: false, exercises: true,
+                                           trim_lessons: true)
+  end
+
+  it "passes --no-trim-lessons through" do
+    download = nil
+    allow(ZenDownloader::Sync).to receive(:new) { |**kwargs| download = kwargs[:download]; sync }
+    command = cli(trim_lessons: false)
+    exit_status { command.sync }
+
+    allow(command).to receive(:download_fetched_chapter).and_return(:result)
+    download.call(:chapter)
+    expect(command).to have_received(:download_fetched_chapter)
+      .with(client, :chapter, "/videos", 6, hash_including(trim_lessons: false))
   end
 
   it "aborts with the cause and a hint when the courses cannot be listed" do
@@ -512,6 +560,7 @@ RSpec.describe ZenDownloader::CLI, "video download" do
   let(:pool) { instance_double(ZenDownloader::SegmentPool, shutdown: nil) }
   let(:hls) { instance_double(ZenDownloader::HlsDownloader) }
   let(:url) { "https://example.com/master.m3u8" }
+  let(:trim) { ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, trailing_silence: true) }
 
   describe "#download_with_progress (private)" do
     before do
@@ -519,10 +568,16 @@ RSpec.describe ZenDownloader::CLI, "video download" do
     end
 
     it "downloads the segments itself and passes its progress on" do
-      allow(hls).to receive(:download).with(url, "/out/01.mp4").and_yield(0.5).and_yield(1.0)
+      allow(hls).to receive(:download).with(url, "/out/01.mp4", trim: nil).and_yield(0.5).and_yield(1.0)
       progress = []
       cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool) { |f| progress << f }
       expect(progress).to eq([0.5, 1.0])
+    end
+
+    it "passes the trim on and returns what was trimmed" do
+      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, tail_seconds: 150, warning: nil)
+      allow(hls).to receive(:download).with(url, "/out/01.mp4", trim: trim).and_return(trimmed)
+      expect(cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool, trim: trim)).to eq(trimmed)
     end
 
     it "falls back to the direct ffmpeg download with one line saying why" do
@@ -538,6 +593,17 @@ RSpec.describe ZenDownloader::CLI, "video download" do
       expect(progress).to eq([0.25])
     end
 
+    it "says the silence is not trimmed when it falls back for a lesson" do
+      allow(hls).to receive(:download).and_raise(ZenDownloader::HlsDownloader::UnsupportedPlaylist, "encrypted")
+      allow(cli).to receive(:download_with_ffmpeg)
+
+      result = :unset
+      expect { result = cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool, trim: trim) }
+        .to output("01.mp4: encrypted; falling back to a direct ffmpeg download (slower, silence not trimmed)\n")
+        .to_stdout
+      expect(result).to be_nil
+    end
+
     it "does not fall back on a network failure" do
       allow(hls).to receive(:download).and_raise(ZenDownloader::Error, "Could not download segment")
       allow(cli).to receive(:download_with_ffmpeg)
@@ -549,17 +615,18 @@ RSpec.describe ZenDownloader::CLI, "video download" do
   end
 
   describe "#download_parallel (private)" do
-    def task(index)
+    def task(index, trim: nil)
       { index: index, total: 2, title: "Movie #{index}", hls_url: url, output_path: "/out/#{index}.mp4",
-        filename: "#{index}.mp4", duration: 60 }
+        filename: "#{index}.mp4", duration: 60, trim: trim }
     end
 
     it "shares one segment pool between all videos and shuts it down afterwards" do
       allow(ZenDownloader::SegmentPool).to receive(:new).and_return(pool)
       pools = Queue.new
-      allow(cli).to receive(:download_with_progress) do |*_, segment_pool:, &block|
+      allow(cli).to receive(:download_with_progress) do |*_, segment_pool:, **, &block|
         pools << segment_pool
         block.call(0.5)
+        nil
       end
 
       errors = nil
@@ -568,6 +635,18 @@ RSpec.describe ZenDownloader::CLI, "video download" do
       expect(ZenDownloader::SegmentPool).to have_received(:new).once
       expect(Array.new(pools.size) { pools.pop }).to eq([pool, pool])
       expect(pool).to have_received(:shutdown)
+    end
+
+    it "prints what was trimmed from each lesson once the progress bars are done" do
+      allow(ZenDownloader::SegmentPool).to receive(:new).and_return(pool)
+      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, tail_seconds: 153, warning: nil)
+      allow(cli).to receive(:download_with_progress) { |*_, trim:, **| trim && trimmed }
+
+      expect { cli.send(:download_parallel, [task(1), task(2, trim: trim)], 2) }
+        .to output(/\nTrimmed lesson silence:\n  - 2\.mp4: trimmed 600 s of lead-in and 153 s of trailing silence\n\z/)
+        .to_stdout_from_any_process
+      expect(cli).to have_received(:download_with_progress).with(url, "/out/2.mp4", 60, segment_pool: pool, trim: trim)
+      expect(cli).to have_received(:download_with_progress).with(url, "/out/1.mp4", 60, segment_pool: pool, trim: nil)
     end
   end
 end
