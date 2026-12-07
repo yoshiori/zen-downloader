@@ -32,7 +32,7 @@ download_dir: ~/Videos/ZEN
 ./dl https://www.nnn.ed.nico/courses/COURSE_ID/chapters/CHAPTER_ID
 
 # With options
-./dl -p 4 https://...  # 4 parallel downloads (default: 6)
+./dl -p 4 https://...  # 4 videos at a time (default: 6)
 ./dl -o /path/to/dir https://...  # Custom output directory
 
 # Reference materials (handouts/slides) as PDF
@@ -43,9 +43,19 @@ download_dir: ~/Videos/ZEN
 ./dl --no-exercises https://...     # Skip the exercise/report JSON dump
 ```
 
-Videos are saved as `NN_<title>.mp4`. Live lessons (ライブ授業) are
-downloaded from their archive once it is published; a lesson that has no
-archive yet is skipped with a message and picked up by a later run.
+Videos are saved as `NN_<title>.mp4`. The video segments (HLS) are
+fetched in parallel, at most 12 at a time across all videos of the run,
+into a temporary directory (`$TMPDIR`, default `/tmp`), and ffmpeg then
+only joins them into the mp4. `-p` sets how many videos are processed at
+once; it does not raise the 12-connection limit. A video needs about
+twice its final size in temporary space while it is joined. Playlists
+this does not support (encrypted, byte-range or unfinished ones) are
+downloaded by ffmpeg directly, which is much slower; a line says so.
+If a segment still fails after retries the video is not saved and the
+next run tries it again.
+
+Live lessons (ライブ授業) are downloaded from their archive once it is
+published; a lesson that has no archive yet is skipped with a message and picked up by a later run.
 
 Reference materials (handouts/slides) are downloaded as PDF by default,
 alongside the videos. Slide-deck references become one slide per page;

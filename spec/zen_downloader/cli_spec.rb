@@ -506,3 +506,68 @@ RSpec.describe ZenDownloader::CLI, "reference deduplication across runs" do
     end
   end
 end
+
+RSpec.describe ZenDownloader::CLI, "video download" do
+  let(:cli) { described_class.new }
+  let(:pool) { instance_double(ZenDownloader::SegmentPool, shutdown: nil) }
+  let(:hls) { instance_double(ZenDownloader::HlsDownloader) }
+  let(:url) { "https://example.com/master.m3u8" }
+
+  describe "#download_with_progress (private)" do
+    before do
+      allow(ZenDownloader::HlsDownloader).to receive(:new).with(pool: pool).and_return(hls)
+    end
+
+    it "downloads the segments itself and passes its progress on" do
+      allow(hls).to receive(:download).with(url, "/out/01.mp4").and_yield(0.5).and_yield(1.0)
+      progress = []
+      cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool) { |f| progress << f }
+      expect(progress).to eq([0.5, 1.0])
+    end
+
+    it "falls back to the direct ffmpeg download with one line saying why" do
+      allow(hls).to receive(:download)
+        .and_raise(ZenDownloader::HlsDownloader::UnsupportedPlaylist, "segments are encrypted (#EXT-X-KEY METHOD=AES-128)")
+      allow(cli).to receive(:download_with_ffmpeg).and_yield(0.25)
+      progress = []
+
+      expect { cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool) { |f| progress << f } }
+        .to output("01.mp4: segments are encrypted (#EXT-X-KEY METHOD=AES-128); " \
+                   "falling back to a direct ffmpeg download (slower)\n").to_stdout
+      expect(cli).to have_received(:download_with_ffmpeg).with(url, "/out/01.mp4", 60)
+      expect(progress).to eq([0.25])
+    end
+
+    it "does not fall back on a network failure" do
+      allow(hls).to receive(:download).and_raise(ZenDownloader::Error, "Could not download segment")
+      allow(cli).to receive(:download_with_ffmpeg)
+
+      expect { cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool) }
+        .to raise_error(ZenDownloader::Error, /Could not download segment/)
+      expect(cli).not_to have_received(:download_with_ffmpeg)
+    end
+  end
+
+  describe "#download_parallel (private)" do
+    def task(index)
+      { index: index, total: 2, title: "Movie #{index}", hls_url: url, output_path: "/out/#{index}.mp4",
+        filename: "#{index}.mp4", duration: 60 }
+    end
+
+    it "shares one segment pool between all videos and shuts it down afterwards" do
+      allow(ZenDownloader::SegmentPool).to receive(:new).and_return(pool)
+      pools = Queue.new
+      allow(cli).to receive(:download_with_progress) do |*_, segment_pool:, &block|
+        pools << segment_pool
+        block.call(0.5)
+      end
+
+      errors = nil
+      expect { errors = cli.send(:download_parallel, [task(1), task(2)], 2) }.to output.to_stdout_from_any_process
+      expect(errors).to be_empty
+      expect(ZenDownloader::SegmentPool).to have_received(:new).once
+      expect(Array.new(pools.size) { pools.pop }).to eq([pool, pool])
+      expect(pool).to have_received(:shutdown)
+    end
+  end
+end

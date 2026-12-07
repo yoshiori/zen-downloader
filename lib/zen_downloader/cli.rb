@@ -469,6 +469,9 @@ module ZenDownloader
       queue = Queue.new
       tasks.each { |task| queue << task }
 
+      # Shared by all videos so the segment connections are capped per process.
+      segment_pool = SegmentPool.new
+
       errors = []
       mutex = Mutex.new
 
@@ -479,8 +482,9 @@ module ZenDownloader
             bar = bar_info[:bar]
 
             begin
-              download_with_progress(task[:hls_url], task[:output_path], task[:duration]) do |progress|
-                bar.current = progress
+              download_with_progress(task[:hls_url], task[:output_path], task[:duration],
+                                     segment_pool: segment_pool) do |fraction|
+                bar.current = (fraction * bar.total).floor
               end
               bar.current = bar.total
               bar.finish
@@ -495,6 +499,7 @@ module ZenDownloader
       end
 
       threads.each(&:join)
+      segment_pool.shutdown
 
       puts ""
       unless errors.empty?
@@ -518,7 +523,17 @@ module ZenDownloader
       padding > 0 ? str + (" " * padding) : str
     end
 
-    def download_with_progress(hls_url, output_path, duration)
+    # Yields the fraction of the video done (0.0..1.0).
+    def download_with_progress(hls_url, output_path, duration, segment_pool:, &on_progress)
+      HlsDownloader.new(pool: segment_pool).download(hls_url, output_path, &on_progress)
+    rescue HlsDownloader::UnsupportedPlaylist => e
+      puts "#{File.basename(output_path)}: #{e.message}; falling back to a direct ffmpeg download (slower)"
+      download_with_ffmpeg(hls_url, output_path, duration, &on_progress)
+    end
+
+    # Lets ffmpeg fetch the HLS URL itself, one segment at a time. Kept for
+    # playlists HlsDownloader does not implement.
+    def download_with_ffmpeg(hls_url, output_path, duration)
       temp_path = "/tmp/zen_download_#{Process.pid}_#{Thread.current.object_id}_#{Time.now.to_i}.mp4"
       progress_path = "/tmp/zen_progress_#{Process.pid}_#{Thread.current.object_id}_#{Time.now.to_i}.txt"
 
@@ -548,7 +563,7 @@ module ZenDownloader
               current_us = matches.last[0].to_i
               current_sec = current_us / 1_000_000
               if duration > 0 && current_sec != last_time
-                yield [current_sec, duration].min
+                yield [current_sec, duration].min.fdiv(duration)
                 last_time = current_sec
               end
             end
