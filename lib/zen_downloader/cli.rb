@@ -153,6 +153,7 @@ module ZenDownloader
       end
     end
 
+    # Returns one ChapterDownloadResult per chapter, in course order.
     def download_course(client, course_id, output_dir, parallel_count)
       course = client.fetch_course(course_id)
 
@@ -162,17 +163,20 @@ module ZenDownloader
       puts "Parallel: #{parallel_count}"
       puts "=" * 50
 
-      course.chapters.each_with_index do |chapter_info, i|
+      results = course.chapters.each_with_index.map do |chapter_info, i|
         puts "\n[Chapter #{i + 1}/#{course.chapters.length}] #{chapter_info.title}"
         puts "-" * 50
         download_chapter(client, course_id, chapter_info.id, output_dir, parallel_count)
       end
 
       puts "\nAll chapters completed!"
+      results
     end
 
+    # Returns a ChapterDownloadResult listing what was skipped or failed.
     def download_chapter(client, course_id, chapter_id, output_dir, parallel_count)
       chapter = client.fetch_chapter(course_id, chapter_id)
+      result = ChapterDownloadResult.new(chapter_id: chapter.id, chapter_title: chapter.title)
 
       # Create directory structure: output_dir/course_title/chapter_title
       course_dir = File.join(output_dir, sanitize_filename(chapter.course_title))
@@ -182,16 +186,17 @@ module ZenDownloader
       puts "Chapter: #{chapter.title}"
       puts "Output: #{chapter_dir}"
 
-      download_videos(client, chapter, chapter_dir, parallel_count) unless options[:references_only]
+      download_videos(client, chapter, chapter_dir, parallel_count, result) unless options[:references_only]
 
       if options[:references] || options[:references_only]
-        download_references(client, course_id, chapter_id, chapter, chapter_dir)
+        download_references(client, course_id, chapter_id, chapter, chapter_dir, result)
       end
 
-      download_exercises(client, chapter, chapter_dir) if options[:exercises]
+      download_exercises(client, chapter, chapter_dir, result) if options[:exercises]
+      result
     end
 
-    def download_videos(client, chapter, chapter_dir, parallel_count)
+    def download_videos(client, chapter, chapter_dir, parallel_count, result)
       course_id = chapter.course_id
       chapter_id = chapter.id
 
@@ -202,11 +207,13 @@ module ZenDownloader
           movie_info = client.fetch_movie_info(course_id, chapter_id, movie.id)
         rescue SectionLockedError
           puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - #{LOCKED_SKIP_MESSAGE}"
+          result.add_issue(:locked, movie.title)
           next
         end
 
         unless movie_info.hls_url
           puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - No HLS URL, skipping..."
+          result.add_issue(:no_hls_url, movie.title)
           next
         end
 
@@ -233,12 +240,14 @@ module ZenDownloader
         puts "No videos to download."
       else
         puts "Downloading #{tasks.length} videos..."
-        download_parallel(tasks, parallel_count)
+        download_parallel(tasks, parallel_count).each do |err|
+          result.add_issue(:video_failed, err[:task][:title], err[:error].message)
+        end
         puts "Downloads completed!"
       end
     end
 
-    def download_references(client, course_id, chapter_id, chapter, chapter_dir)
+    def download_references(client, course_id, chapter_id, chapter, chapter_dir, result)
       sections = chapter.reference_sections
 
       if sections.empty?
@@ -254,6 +263,7 @@ module ZenDownloader
           references = client.fetch_section_references(course_id, chapter_id, section)
         rescue SectionLockedError
           puts "#{label} - #{LOCKED_SKIP_MESSAGE}"
+          result.add_issue(:locked, section.title)
           next
         end
 
@@ -263,12 +273,12 @@ module ZenDownloader
         end
 
         references.each_with_index do |reference, j|
-          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, seen_signatures)
+          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, seen_signatures, result)
         end
       end
     end
 
-    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures)
+    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures, result)
       filename = reference_filename(index, section.title, ref_index, ref_count)
       output_path = File.join(chapter_dir, filename)
 
@@ -287,9 +297,10 @@ module ZenDownloader
       puts "#{label} - saved #{filename} (#{result})"
     rescue StandardError => e
       puts "#{label} - failed: #{e.message}"
+      result.add_issue(:reference_failed, section.title, e.message)
     end
 
-    def download_exercises(client, chapter, chapter_dir)
+    def download_exercises(client, chapter, chapter_dir, result)
       sections = chapter.exercise_sections
       if sections.empty?
         puts "No confirmation exercises found."
@@ -312,6 +323,7 @@ module ZenDownloader
           exercise = client.fetch_exercise(section)
           if exercise.empty?
             puts "#{label} - No content yet (locked or not attempted), skipping..."
+            result.add_issue(:exercise_no_content, section.title)
             next
           end
 
@@ -319,6 +331,7 @@ module ZenDownloader
           puts "#{label} - saved #{filename}"
         rescue StandardError => e
           puts "#{label} - failed: #{e.message}"
+          result.add_issue(:exercise_failed, section.title, e.message)
         end
       end
     end
@@ -346,6 +359,7 @@ module ZenDownloader
       name.gsub(/[\/\\:*?"<>|]/, "_").gsub(/\s+/, "_")
     end
 
+    # Returns the failed downloads as [{ task:, error: }].
     def download_parallel(tasks, parallel_count)
       multi = TTY::ProgressBar::Multi.new("[:bar] :current/:total", width: 40, output: $stdout)
 
@@ -404,6 +418,7 @@ module ZenDownloader
           puts "  - #{err[:task][:filename]}: #{err[:error].message}"
         end
       end
+      errors
     end
 
     def truncate_title(title, max_length)
