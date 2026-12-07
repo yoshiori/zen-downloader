@@ -43,6 +43,10 @@ download_dir: ~/Videos/ZEN
 ./dl --no-exercises https://...     # Skip the exercise/report JSON dump
 ```
 
+Videos are saved as `NN_<title>.mp4`. Live lessons (ライブ授業) are
+downloaded from their archive once it is published; a lesson that has no
+archive yet is skipped with a message and picked up by a later run.
+
 Reference materials (handouts/slides) are downloaded as PDF by default,
 alongside the videos. Slide-deck references become one slide per page;
 HTML document references are captured via the browser's print-to-PDF.
