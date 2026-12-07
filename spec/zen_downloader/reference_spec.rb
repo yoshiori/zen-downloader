@@ -127,6 +127,26 @@ RSpec.describe ZenDownloader::Lesson do
       expect(lesson_with("broadcast_status" => "archive", "archive" => { "url" => nil }).hls_url).to be_nil
       expect(lesson_with("broadcast_status" => "archive", "archive" => { "url" => { "hls" => "" } }).hls_url).to be_nil
     end
+
+    it "exposes the archive start offset where the official player starts playback" do
+      lesson = lesson_with("broadcast_status" => "archive",
+                           "archive" => { "url" => { "hls" => hls }, "second" => 6240, "start_offset" => 600 })
+      expect(lesson.start_offset).to eq(600)
+    end
+
+    it "truncates a fractional start offset to whole seconds" do
+      expect(lesson_with("archive" => { "start_offset" => 600.7 }).start_offset).to eq(600)
+      expect(lesson_with("archive" => { "start_offset" => "600" }).start_offset).to eq(600)
+    end
+
+    it "has a start offset of 0 when it is missing, negative or not a number" do
+      expect(lesson_with({}).start_offset).to eq(0)
+      expect(lesson_with("archive" => nil).start_offset).to eq(0)
+      expect(lesson_with("archive" => { "start_offset" => nil }).start_offset).to eq(0)
+      expect(lesson_with("archive" => { "start_offset" => -5 }).start_offset).to eq(0)
+      expect(lesson_with("archive" => { "start_offset" => "soon" }).start_offset).to eq(0)
+      expect(lesson_with("archive" => { "start_offset" => Float::INFINITY }).start_offset).to eq(0)
+    end
   end
 end
 

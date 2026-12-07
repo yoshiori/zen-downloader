@@ -691,7 +691,7 @@ module ZenDownloader
   class Lesson
     ARCHIVED_STATUS = "archive"
 
-    attr_reader :id, :title, :references, :length, :broadcast_status, :hls_url
+    attr_reader :id, :title, :references, :length, :broadcast_status, :hls_url, :start_offset
 
     def initialize(data)
       lesson = data["lesson"]
@@ -702,6 +702,8 @@ module ZenDownloader
       @length = lesson.dig("archive", "second") || lesson["length"]
       @broadcast_status = lesson["broadcast_status"]
       @hls_url = extract_archive_hls_url(lesson)
+      # Seconds of lead-in before the lecture; the official player starts here.
+      @start_offset = extract_start_offset(lesson)
       @references = (lesson["references"] || []).map do |ref|
         Reference.new(title: ref["title"] || @title, url: ref["content_url"])
       end
@@ -716,6 +718,13 @@ module ZenDownloader
 
       url = lesson.dig("archive", "url", "hls")
       url.nil? || url.empty? ? nil : url
+    end
+
+    def extract_start_offset(lesson)
+      seconds = Float(lesson.dig("archive", "start_offset"), exception: false)
+      return 0 unless seconds&.finite? && seconds.positive?
+
+      seconds.floor
     end
   end
 
