@@ -176,6 +176,21 @@ RSpec.describe ZenDownloader::Chapter do
 end
 
 RSpec.describe ZenDownloader::Section do
+  describe "#content_unavailable?" do
+    def section(extra)
+      described_class.new({ "resource_type" => "exercise", "id" => 1, "title" => "Quiz" }.merge(extra))
+    end
+
+    it "is true only when the API says content_available is false" do
+      expect(section("content_available" => false)).to be_content_unavailable
+      expect(section("content_available" => true)).not_to be_content_unavailable
+    end
+
+    it "treats a missing content_available as available" do
+      expect(section({})).not_to be_content_unavailable
+    end
+  end
+
   it "exposes the broadcast status of a live lesson section" do
     section = described_class.new(
       "resource_type" => "lesson", "id" => 34_184_219_320, "title" => "授業",

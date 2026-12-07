@@ -108,6 +108,42 @@ RSpec.describe ZenDownloader::CLI do
     end
   end
 
+# A passed chapter's exercise the service has closed (content_available:
+# false) will never be served again, so it is skipped instead of failing.
+describe "exercises the service no longer serves" do
+  let(:client) { instance_double(ZenDownloader::Client) }
+  let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
+  let(:chapter) do
+    ZenDownloader::Chapter.new(
+      { "chapter" => { "id" => "ch", "title" => "Ch", "sections" => [
+        { "id" => "e1", "title" => "Quiz", "resource_type" => "exercise", "content_available" => false }
+      ] } },
+      "c"
+    )
+  end
+
+  before { allow(client).to receive(:fetch_exercise) }
+
+  it "skips it without opening the page and without an issue" do
+    Dir.mktmpdir do |dir|
+      expect { cli.send(:download_exercises, client, chapter, dir, result) }
+        .to output("Saving confirmation exercises as JSON...\n" \
+                   "[1/1] Quiz - No longer served by ZEN (content_available: false), skipping...\n").to_stdout
+      expect(Dir.children(dir)).to be_empty
+    end
+    expect(client).not_to have_received(:fetch_exercise)
+    expect(result).to be_complete
+  end
+
+  it "keeps an already saved file as before" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "01_Quiz.json"), "{}")
+      expect { cli.send(:download_exercises, client, chapter, dir, result) }
+        .to output(/01_Quiz.json already exists, skipping/).to_stdout
+    end
+  end
+end
+
   # Archived live lessons are downloaded like movies; their HLS URL comes from
   # the lesson API instead of the movie API.
   describe "video sections" do

@@ -18,7 +18,7 @@ module ZenDownloader
 
     class Report
       attr_reader :completed, :failed, :would_download
-      attr_accessor :already_complete, :not_passed
+      attr_accessor :already_complete, :not_passed, :unavailable
 
       def initialize
         @completed = []
@@ -26,6 +26,7 @@ module ZenDownloader
         @would_download = []
         @already_complete = 0
         @not_passed = 0
+        @unavailable = 0
       end
 
       def success?
@@ -93,9 +94,11 @@ module ZenDownloader
       end
 
       result = @download.call(chapter)
-      problems = verification_problems(chapter, result, dir)
+      unavailable = unavailable_sections(chapter, dir)
+      report.unavailable += unavailable.length
+      problems = verification_problems(chapter, result, dir, unavailable)
       if problems.empty?
-        write_marker(course, chapter, dir)
+        write_marker(course, chapter, dir, unavailable)
         report.completed << label
       else
         report.failed << Failure.new(label, problems.join(", "))
@@ -108,9 +111,9 @@ module ZenDownloader
     # Returns the problem kinds (issue kinds, missing_file, empty_file).
     # Reference PDFs are only checked through the issues: identical materials
     # are saved once, so how many files to expect is not known up front.
-    def verification_problems(chapter, result, dir)
+    def verification_problems(chapter, result, dir, unavailable)
       problems = result.issues.map(&:kind)
-      expected_files(chapter).each do |filename|
+      expected_files(chapter, unavailable).each do |filename|
         path = File.join(dir, filename)
         if !File.exist?(path)
           @out.puts "Verification: #{filename} is missing"
@@ -123,14 +126,27 @@ module ZenDownloader
       problems.uniq
     end
 
-    def expected_files(chapter)
+    def expected_files(chapter, unavailable)
       videos = chapter.video_sections.each_with_index.map { |s, i| OutputLayout.video_filename(i + 1, s.title) }
-      exercises = chapter.exercise_sections.each_with_index.map { |s, i| OutputLayout.exercise_filename(i + 1, s.title) }
-      videos + exercises
+      videos + exercise_files(chapter).reject { |section, _| unavailable.include?(section) }.map(&:last)
+    end
+
+    def exercise_files(chapter)
+      chapter.exercise_sections.each_with_index.map { |s, i| [s, OutputLayout.exercise_filename(i + 1, s.title)] }
+    end
+
+    # Exercise/report sections of this passed chapter that ZEN has closed
+    # (content_available: false) and that no earlier run saved. They are not
+    # expected on disk. Videos are never exempt: one that cannot be fetched
+    # must still fail the chapter.
+    def unavailable_sections(chapter, dir)
+      exercise_files(chapter).select { |section, filename|
+        section.content_unavailable? && !File.exist?(File.join(dir, filename))
+      }.map(&:first)
     end
 
     # Written via rename so a reader never sees a half-written marker.
-    def write_marker(course, chapter, dir)
+    def write_marker(course, chapter, dir, unavailable)
       marker = {
         schema_version: MARKER_SCHEMA_VERSION,
         course_id: course.id,
@@ -139,7 +155,9 @@ module ZenDownloader
         chapter_title: chapter.title,
         completed_at: @clock.call.iso8601,
         video_count: chapter.video_sections.length,
-        exercise_count: chapter.exercise_sections.length
+        # Exercise files on disk; the closed sections are listed instead.
+        exercise_count: chapter.exercise_sections.length - unavailable.length,
+        unavailable_sections: unavailable.map(&:title)
       }
       path = File.join(dir, MARKER_FILENAME)
       temp_path = "#{path}.tmp-#{Process.pid}"
@@ -165,6 +183,8 @@ module ZenDownloader
       totals = "completed=#{report.completed.length} failed=#{report.failed.length} " \
                "already_complete=#{report.already_complete} not_passed=#{report.not_passed}"
       totals += " would_download=#{report.would_download.length}" if dry_run
+      # Appended last: zen_daily.sh parses this line.
+      totals += " unavailable=#{report.unavailable}"
       @out.puts "  totals: #{totals}"
     end
   end

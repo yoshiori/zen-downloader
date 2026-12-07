@@ -650,6 +650,12 @@ module ZenDownloader
       @length = data["length"]
       @content_url = data["content_url"]
       @broadcast_status = data["broadcast_status"]
+      @content_available = data["content_available"]
+    end
+
+    # Only an explicit false counts: older API payloads omit the key.
+    def content_unavailable?
+      @content_available == false
     end
 
     def movie?

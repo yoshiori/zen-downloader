@@ -40,14 +40,14 @@ RSpec.describe ZenDownloader::Sync do
                                               "subject_category" => { "title" => title }, "chapters" => chapters } })
   end
 
-  def chapter(course_id, course_title, id, title)
+  def chapter(course_id, course_title, id, title, unavailable: [])
     ZenDownloader::Chapter.new(
       { "chapter" => { "id" => id, "title" => title, "sections" => [
         { "id" => "#{id}m1", "title" => "Intro movie", "resource_type" => "movie" },
         { "id" => "#{id}e1", "title" => "Quiz", "resource_type" => "exercise" },
         { "id" => "#{id}l1", "title" => "Live lesson", "resource_type" => "lesson" },
         { "id" => "#{id}r1", "title" => "Report", "resource_type" => "report" }
-      ] } },
+      ].map { |s| unavailable.include?(s["title"]) ? s.merge("content_available" => false) : s } } },
       course_id, course_title
     )
   end
@@ -79,8 +79,9 @@ RSpec.describe ZenDownloader::Sync do
     courses.each { |c| allow(client).to receive(:fetch_course).with(c.id).and_return(c) }
   end
 
-  def allow_chapter(course_id, course_title, id, title)
-    allow(client).to receive(:fetch_chapter).with(course_id, id).and_return(chapter(course_id, course_title, id, title))
+  def allow_chapter(course_id, course_title, id, title, unavailable: [])
+    allow(client).to receive(:fetch_chapter).with(course_id, id)
+                                            .and_return(chapter(course_id, course_title, id, title, unavailable: unavailable))
   end
 
   def summary
@@ -115,7 +116,7 @@ RSpec.describe ZenDownloader::Sync do
       expect(summary).to eq(<<~TEXT)
         Sync summary
           completed: CS_概論/第1回_Passed
-          totals: completed=1 failed=0 already_complete=1 not_passed=1
+          totals: completed=1 failed=0 already_complete=1 not_passed=1 unavailable=0
       TEXT
     end
   end
@@ -138,7 +139,8 @@ RSpec.describe ZenDownloader::Sync do
         "chapter_title" => "第1回 Passed",
         "completed_at" => "2026-12-07T06:30:00+09:00",
         "video_count" => 2,
-        "exercise_count" => 2
+        "exercise_count" => 2,
+        "unavailable_sections" => []
       )
     end
 
@@ -161,6 +163,69 @@ RSpec.describe ZenDownloader::Sync do
     end
   end
 
+  # Observed: a passed chapter's exercise with content_available: false only
+  # shows a permission message, so it can never be downloaded again.
+  describe "a section the service no longer serves" do
+    let(:download_behaviour) do
+      lambda do |_chapter, dir|
+        %w[01_Intro_movie.mp4 02_Live_lesson.mp4 02_Report.json].each { |n| File.write(File.join(dir, n), "data") }
+        nil
+      end
+    end
+
+    before do
+      enroll(course(1, "CS 概論", [chapter_entry(11, "第1回 Passed", "passed")]))
+      allow_chapter(1, "CS 概論", 11, "第1回 Passed", unavailable: ["Quiz"])
+    end
+
+    def marker
+      JSON.parse(File.read(marker_path("CS 概論", "第1回 Passed"), encoding: "UTF-8"))
+    end
+
+    it "completes the chapter and records the section in the marker" do
+      expect(sync.run).to be_success
+      expect(marker).to include("exercise_count" => 1, "unavailable_sections" => ["Quiz"])
+    end
+
+    it "counts it at the end of the totals line" do
+      sync.run
+      expect(summary).to eq(<<~TEXT)
+        Sync summary
+          completed: CS_概論/第1回_Passed
+          totals: completed=1 failed=0 already_complete=0 not_passed=0 unavailable=1
+      TEXT
+    end
+
+    context "when its file was saved by an earlier download" do
+      let(:download_behaviour) { ->(chapter, dir) { write_expected_files(chapter, dir) } }
+
+      it "verifies and counts the file as usual" do
+        expect(sync.run).to be_success
+        expect(marker).to include("exercise_count" => 2, "unavailable_sections" => [])
+        expect(summary).to include("unavailable=0")
+      end
+    end
+  end
+
+  describe "a video the service no longer serves" do
+    let(:download_behaviour) do
+      lambda do |_chapter, dir|
+        %w[02_Live_lesson.mp4 01_Quiz.json 02_Report.json].each { |n| File.write(File.join(dir, n), "data") }
+        nil
+      end
+    end
+
+    before do
+      enroll(course(1, "CS 概論", [chapter_entry(11, "第1回 Passed", "passed")]))
+      allow_chapter(1, "CS 概論", 11, "第1回 Passed", unavailable: ["Intro movie"])
+    end
+
+    it "still fails the chapter" do
+      expect(sync.run).not_to be_success
+      expect(summary).to include("failed: CS_概論/第1回_Passed (missing_file)")
+    end
+  end
+
   describe "verification failures" do
     before do
       enroll(course(1, "CS 概論", [chapter_entry(11, "第1回 Passed", "passed")]))
@@ -174,7 +239,7 @@ RSpec.describe ZenDownloader::Sync do
       expect(summary).to eq(<<~TEXT)
         Sync summary
           failed: CS_概論/第1回_Passed (#{reason})
-          totals: completed=0 failed=1 already_complete=0 not_passed=0
+          totals: completed=0 failed=1 already_complete=0 not_passed=0 unavailable=0
       TEXT
     end
 
@@ -259,7 +324,7 @@ RSpec.describe ZenDownloader::Sync do
           completed: CS_概論/第2回_Works
           failed: Broken (ZenDownloader::Error: API error: 500)
           failed: CS_概論/第1回_Fails (Ferrum::DeadBrowserError: Browser is dead)
-          totals: completed=1 failed=2 already_complete=0 not_passed=0
+          totals: completed=1 failed=2 already_complete=0 not_passed=0 unavailable=0
       TEXT
     end
   end
@@ -275,7 +340,7 @@ RSpec.describe ZenDownloader::Sync do
     expect(sync.run).to be_success
     expect(summary).to eq(<<~TEXT)
       Sync summary
-        totals: completed=0 failed=0 already_complete=0 not_passed=1
+        totals: completed=0 failed=0 already_complete=0 not_passed=1 unavailable=0
     TEXT
   end
 
@@ -306,7 +371,7 @@ RSpec.describe ZenDownloader::Sync do
           would download: 第1回_Passed
 
         Sync summary
-          totals: completed=0 failed=0 already_complete=1 not_passed=1 would_download=2
+          totals: completed=0 failed=0 already_complete=1 not_passed=1 would_download=2 unavailable=0
       TEXT
     end
   end

@@ -418,6 +418,13 @@ module ZenDownloader
           next
         end
 
+        # The page of a closed section only shows a permission message, and
+        # it stays closed, so retrying would fail the chapter forever.
+        if section.content_unavailable?
+          puts "#{label} - No longer served by ZEN (content_available: false), skipping..."
+          next
+        end
+
         begin
           exercise = client.fetch_exercise(section)
           if exercise.empty?

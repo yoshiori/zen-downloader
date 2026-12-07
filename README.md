@@ -75,9 +75,15 @@ verifies that the download reported no problems and that every video
 (`NN_<title>.mp4`) and exercise (`NN_<title>.json`) file exists and is not
 empty. Only then does it write `.zen-complete.json` into the chapter
 directory, recording the course/chapter IDs and titles, the completion time
-and the number of videos and exercises. Chapters that already have this
+the number of videos and of exercise files saved, and (`unavailable_sections`)
+the titles of exercises/reports skipped because ZEN no longer serves them.
+Chapters that already have this
 marker are skipped, so a chapter downloaded earlier without `sync` only gets
-verified and marked. Do not rename or move the marker: other tools rely on
+verified and marked. An exercise or report whose API entry says
+`content_available: false` is closed by ZEN (its page only shows a
+permission message) and will not come back, so when no earlier run saved
+it, it is skipped with a line saying so and is not required for the
+marker. Videos have no such exemption. Do not rename or move the marker: other tools rely on
 it to know a chapter is complete.
 
 The run ends with a summary:
@@ -86,8 +92,11 @@ The run ends with a summary:
 Sync summary
   completed: <course>/<chapter>
   failed: <course>/<chapter> (<issue kinds, or error class and message>)
-  totals: completed=1 failed=1 already_complete=12 not_passed=3
+  totals: completed=1 failed=1 already_complete=12 not_passed=3 unavailable=1
 ```
+
+`unavailable` counts the exercises/reports skipped as no longer served in
+this run (with `--dry-run` it comes after `would_download` and is 0).
 
 Exit status is 0 when every finished chapter was completed (or there was
 nothing to do) and 1 when any chapter failed or the run could not start
