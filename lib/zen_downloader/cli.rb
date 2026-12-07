@@ -153,6 +153,7 @@ module ZenDownloader
       end
     end
 
+    # Returns one ChapterDownloadResult per chapter, in course order.
     def download_course(client, course_id, output_dir, parallel_count)
       course = client.fetch_course(course_id)
 
@@ -162,17 +163,20 @@ module ZenDownloader
       puts "Parallel: #{parallel_count}"
       puts "=" * 50
 
-      course.chapters.each_with_index do |chapter_info, i|
+      results = course.chapters.each_with_index.map do |chapter_info, i|
         puts "\n[Chapter #{i + 1}/#{course.chapters.length}] #{chapter_info.title}"
         puts "-" * 50
         download_chapter(client, course_id, chapter_info.id, output_dir, parallel_count)
       end
 
       puts "\nAll chapters completed!"
+      results
     end
 
+    # Returns a ChapterDownloadResult listing what was skipped or failed.
     def download_chapter(client, course_id, chapter_id, output_dir, parallel_count)
       chapter = client.fetch_chapter(course_id, chapter_id)
+      result = ChapterDownloadResult.new(chapter_id: chapter.id, chapter_title: chapter.title)
 
       # Create directory structure: output_dir/course_title/chapter_title
       course_dir = File.join(output_dir, sanitize_filename(chapter.course_title))
@@ -182,50 +186,54 @@ module ZenDownloader
       puts "Chapter: #{chapter.title}"
       puts "Output: #{chapter_dir}"
 
-      download_videos(client, chapter, chapter_dir, parallel_count) unless options[:references_only]
+      download_videos(client, chapter, chapter_dir, parallel_count, result) unless options[:references_only]
 
       if options[:references] || options[:references_only]
-        download_references(client, course_id, chapter_id, chapter, chapter_dir)
+        download_references(client, course_id, chapter_id, chapter, chapter_dir, result)
       end
 
-      download_exercises(client, chapter, chapter_dir) if options[:exercises]
+      download_exercises(client, chapter, chapter_dir, result) if options[:exercises]
+      result
     end
 
-    def download_videos(client, chapter, chapter_dir, parallel_count)
+    def download_videos(client, chapter, chapter_dir, parallel_count, result)
       course_id = chapter.course_id
       chapter_id = chapter.id
 
       # Prepare download tasks
       tasks = []
-      chapter.movies.each_with_index do |movie, i|
+      sections = chapter.video_sections
+      sections.each_with_index do |section, i|
+        label = "[#{i + 1}/#{sections.length}] #{section.title}"
         begin
-          movie_info = client.fetch_movie_info(course_id, chapter_id, movie.id)
+          video_info = fetch_video_info(client, course_id, chapter_id, section)
         rescue SectionLockedError
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - #{LOCKED_SKIP_MESSAGE}"
+          puts "#{label} - #{LOCKED_SKIP_MESSAGE}"
+          result.add_issue(:locked, section.title)
           next
         end
 
-        unless movie_info.hls_url
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - No HLS URL, skipping..."
+        unless video_info.hls_url
+          skip_video_without_hls(section, video_info, label, result)
           next
         end
 
-        filename = format("%02d_%s.mp4", i + 1, sanitize_filename(movie.title))
+        filename = format("%02d_%s.mp4", i + 1, sanitize_filename(section.title))
         output_path = File.join(chapter_dir, filename)
 
         if File.exist?(output_path)
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - Already exists, skipping..."
+          puts "#{label} - Already exists, skipping..."
           next
         end
 
         tasks << {
           index: i + 1,
-          total: chapter.movies.length,
-          title: movie.title,
-          hls_url: movie_info.hls_url,
+          total: sections.length,
+          title: section.title,
+          hls_url: video_info.hls_url,
           output_path: output_path,
           filename: filename,
-          duration: movie_info.length || 0
+          duration: video_info.length || 0
         }
       end
 
@@ -233,12 +241,36 @@ module ZenDownloader
         puts "No videos to download."
       else
         puts "Downloading #{tasks.length} videos..."
-        download_parallel(tasks, parallel_count)
+        download_parallel(tasks, parallel_count).each do |err|
+          result.add_issue(:video_failed, err[:task][:title], err[:error].message)
+        end
         puts "Downloads completed!"
       end
     end
 
-    def download_references(client, course_id, chapter_id, chapter, chapter_dir)
+    # Both MovieInfo and Lesson answer hls_url and length. Each fetch is
+    # memoized by the client, so the reference phase reuses it.
+    def fetch_video_info(client, course_id, chapter_id, section)
+      if section.lesson?
+        client.fetch_lesson(course_id, chapter_id, section.id)
+      else
+        client.fetch_movie_info(course_id, chapter_id, section.id)
+      end
+    end
+
+    def skip_video_without_hls(section, video_info, label, result)
+      if section.lesson?
+        status = "broadcast_status: #{video_info.broadcast_status}"
+        puts "#{label} - Archive video not available yet (#{status}), skipping; " \
+             "a later run will download it once the archive is published..."
+        result.add_issue(:no_archive, section.title, status)
+      else
+        puts "#{label} - No HLS URL, skipping..."
+        result.add_issue(:no_hls_url, section.title)
+      end
+    end
+
+    def download_references(client, course_id, chapter_id, chapter, chapter_dir, result)
       sections = chapter.reference_sections
 
       if sections.empty?
@@ -254,6 +286,7 @@ module ZenDownloader
           references = client.fetch_section_references(course_id, chapter_id, section)
         rescue SectionLockedError
           puts "#{label} - #{LOCKED_SKIP_MESSAGE}"
+          result.add_issue(:locked, section.title)
           next
         end
 
@@ -263,12 +296,12 @@ module ZenDownloader
         end
 
         references.each_with_index do |reference, j|
-          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, seen_signatures)
+          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, seen_signatures, result)
         end
       end
     end
 
-    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures)
+    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures, result)
       filename = reference_filename(index, section.title, ref_index, ref_count)
       output_path = File.join(chapter_dir, filename)
 
@@ -277,19 +310,20 @@ module ZenDownloader
         return
       end
 
-      result, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: seen_signatures)
-      if result == :duplicate
+      outcome, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: seen_signatures)
+      if outcome == :duplicate
         puts "#{label} - same material as an earlier section, skipping..."
         return
       end
 
       seen_signatures << signature
-      puts "#{label} - saved #{filename} (#{result})"
+      puts "#{label} - saved #{filename} (#{outcome})"
     rescue StandardError => e
       puts "#{label} - failed: #{e.message}"
+      result.add_issue(:reference_failed, section.title, e.message)
     end
 
-    def download_exercises(client, chapter, chapter_dir)
+    def download_exercises(client, chapter, chapter_dir, result)
       sections = chapter.exercise_sections
       if sections.empty?
         puts "No confirmation exercises found."
@@ -312,6 +346,7 @@ module ZenDownloader
           exercise = client.fetch_exercise(section)
           if exercise.empty?
             puts "#{label} - No content yet (locked or not attempted), skipping..."
+            result.add_issue(:exercise_no_content, section.title)
             next
           end
 
@@ -319,6 +354,7 @@ module ZenDownloader
           puts "#{label} - saved #{filename}"
         rescue StandardError => e
           puts "#{label} - failed: #{e.message}"
+          result.add_issue(:exercise_failed, section.title, e.message)
         end
       end
     end
@@ -346,6 +382,7 @@ module ZenDownloader
       name.gsub(/[\/\\:*?"<>|]/, "_").gsub(/\s+/, "_")
     end
 
+    # Returns the failed downloads as [{ task:, error: }].
     def download_parallel(tasks, parallel_count)
       multi = TTY::ProgressBar::Multi.new("[:bar] :current/:total", width: 40, output: $stdout)
 
@@ -404,6 +441,7 @@ module ZenDownloader
           puts "  - #{err[:task][:filename]}: #{err[:error].message}"
         end
       end
+      errors
     end
 
     def truncate_title(title, max_length)

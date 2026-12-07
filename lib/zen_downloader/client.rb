@@ -560,6 +560,12 @@ module ZenDownloader
       @sections.select(&:movie?)
     end
 
+    # Sections downloaded as video: on-demand movies plus archived live
+    # lessons, in chapter order (their position gives the file number).
+    def video_sections
+      @sections.select { |s| s.movie? || s.lesson? }
+    end
+
     # Sections whose detail can carry downloadable reference material.
     def reference_sections
       @sections.select { |s| %w[movie lesson].include?(s.resource_type) }
@@ -573,7 +579,7 @@ module ZenDownloader
   end
 
   class Section
-    attr_reader :id, :title, :resource_type, :length, :content_url
+    attr_reader :id, :title, :resource_type, :length, :content_url, :broadcast_status
 
     def initialize(data)
       @id = data["id"]
@@ -581,10 +587,15 @@ module ZenDownloader
       @resource_type = data["resource_type"]
       @length = data["length"]
       @content_url = data["content_url"]
+      @broadcast_status = data["broadcast_status"]
     end
 
     def movie?
       @resource_type == "movie"
+    end
+
+    def lesson?
+      @resource_type == "lesson"
     end
 
     def formatted_length
@@ -610,15 +621,33 @@ module ZenDownloader
   # which nests everything under a "lesson" key and exposes references as
   # { "title", "content_url" } entries.
   class Lesson
-    attr_reader :id, :title, :references
+    ARCHIVED_STATUS = "archive"
+
+    attr_reader :id, :title, :references, :length, :broadcast_status, :hls_url
 
     def initialize(data)
       lesson = data["lesson"]
       @id = lesson["id"]
       @title = lesson["title"]
+      # The recording starts before and ends after the scheduled lesson, so the
+      # archive duration is what ffmpeg will actually download.
+      @length = lesson.dig("archive", "second") || lesson["length"]
+      @broadcast_status = lesson["broadcast_status"]
+      @hls_url = extract_archive_hls_url(lesson)
       @references = (lesson["references"] || []).map do |ref|
         Reference.new(title: ref["title"] || @title, url: ref["content_url"])
       end
+    end
+
+    private
+
+    # Only an archived lesson can be replayed; before, during, or right after
+    # the broadcast there is no video to fetch yet.
+    def extract_archive_hls_url(lesson)
+      return nil unless @broadcast_status == ARCHIVED_STATUS
+
+      url = lesson.dig("archive", "url", "hls")
+      url.nil? || url.empty? ? nil : url
     end
   end
 
