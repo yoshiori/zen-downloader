@@ -84,6 +84,38 @@ RSpec.describe ZenDownloader::Lesson do
       expect(lesson.references).to eq([])
     end
   end
+
+  describe "archive video" do
+    def lesson_with(attrs)
+      described_class.new("lesson" => { "id" => 1, "title" => "t" }.merge(attrs))
+    end
+
+    let(:hls) { "https://cdn-private.nnn.ed.nico/archive/playlist.m3u8" }
+
+    it "exposes the archive HLS URL and length of an archived lesson" do
+      lesson = lesson_with("broadcast_status" => "archive", "length" => 5400,
+                           "archive" => { "url" => { "hls" => hls }, "second" => 5400 })
+      expect(lesson.broadcast_status).to eq("archive")
+      expect(lesson.hls_url).to eq(hls)
+      expect(lesson.length).to eq(5400)
+    end
+
+    it "has no HLS URL before the lesson is archived" do
+      lesson = lesson_with("broadcast_status" => "before_broadcast", "length" => 5400,
+                           "archive" => { "url" => { "hls" => hls } })
+      expect(lesson.hls_url).to be_nil
+    end
+
+    it "has no HLS URL when the archive key is missing" do
+      expect(lesson_with("broadcast_status" => "archive").hls_url).to be_nil
+    end
+
+    it "has no HLS URL when the archive URL is null or empty" do
+      expect(lesson_with("broadcast_status" => "archive", "archive" => nil).hls_url).to be_nil
+      expect(lesson_with("broadcast_status" => "archive", "archive" => { "url" => nil }).hls_url).to be_nil
+      expect(lesson_with("broadcast_status" => "archive", "archive" => { "url" => { "hls" => "" } }).hls_url).to be_nil
+    end
+  end
 end
 
 RSpec.describe ZenDownloader::Chapter do
@@ -110,11 +142,41 @@ RSpec.describe ZenDownloader::Chapter do
     end
   end
 
+  describe "#video_sections" do
+    it "returns movie and lesson sections in chapter order" do
+      chapter = described_class.new(data, "course1", "コース")
+      expect(chapter.video_sections.map(&:id)).to eq([1, 3])
+    end
+
+    it "keeps #movies limited to movie sections" do
+      chapter = described_class.new(data, "course1", "コース")
+      expect(chapter.movies.map(&:id)).to eq([1])
+    end
+  end
+
   describe "#exercise_sections" do
     it "returns only exercise and report sections (which carry confirmation questions)" do
       chapter = described_class.new(data, "course1", "コース")
       types = chapter.exercise_sections.map(&:resource_type)
       expect(types).to eq(%w[exercise report])
     end
+  end
+end
+
+RSpec.describe ZenDownloader::Section do
+  it "exposes the broadcast status of a live lesson section" do
+    section = described_class.new(
+      "resource_type" => "lesson", "id" => 34_184_219_320, "title" => "授業",
+      "length" => 5640, "broadcast_status" => "archive"
+    )
+    expect(section.broadcast_status).to eq("archive")
+    expect(section).to be_lesson
+    expect(section).not_to be_movie
+  end
+
+  it "has no broadcast status for a movie section" do
+    section = described_class.new("resource_type" => "movie", "id" => 1, "title" => "動画")
+    expect(section.broadcast_status).to be_nil
+    expect(section).not_to be_lesson
   end
 end
