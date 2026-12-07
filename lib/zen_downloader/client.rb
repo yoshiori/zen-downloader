@@ -24,6 +24,7 @@ module ZenDownloader
     NETWORK_CHANGED_ERROR = "ERR_NETWORK_CHANGED"
     NAVIGATION_ATTEMPTS = 3
     NAVIGATION_RETRY_WAIT = 2
+    MY_COURSES_PAGE_SIZE = 20
 
     def initialize(config)
       @config = config
@@ -67,6 +68,24 @@ module ZenDownloader
     def fetch_page(url)
       ensure_logged_in
       get_page(url)
+    end
+
+    # Pages through the dashboard listing until total_course_count courses are
+    # collected; an empty page ends it early so a wrong total cannot loop forever.
+    def fetch_my_courses
+      ensure_logged_in
+
+      courses = []
+      loop do
+        data = fetch_api("/v3/dashboard/my_courses?service=zen_univ&limit=#{MY_COURSES_PAGE_SIZE}&offset=#{courses.length}")
+        services = data["services"] || []
+        page = services.flat_map { |service| service["courses"] || [] }
+        break if page.empty?
+
+        courses.concat(page.map { |c| EnrolledCourse.new(c) })
+        break if courses.length >= services.sum { |service| service["total_course_count"].to_i }
+      end
+      courses
     end
 
     def fetch_course(course_id)
@@ -535,6 +554,37 @@ module ZenDownloader
   end
 
   class ChapterInfo
+    attr_reader :id, :title, :progress
+
+    def initialize(data)
+      @id = data["id"]
+      @title = data["title"]
+      @progress = ChapterProgress.new(data["progress"])
+    end
+  end
+
+  # The learner's progress through a chapter, as listed in the course.
+  class ChapterProgress
+    # Only "passed" has been observed to mean finished (videos watched, tests
+    # and report done); unfinished chapters report "ready".
+    PASSED_STATUS = "passed"
+
+    attr_reader :status, :passed_count, :total_count
+
+    def initialize(data)
+      data ||= {}
+      @status = data["status"]
+      @passed_count = data["passed_count"]
+      @total_count = data["total_count"]
+    end
+
+    def passed?
+      @status == PASSED_STATUS
+    end
+  end
+
+  # A course the user is enrolled in, from the dashboard listing.
+  class EnrolledCourse
     attr_reader :id, :title
 
     def initialize(data)

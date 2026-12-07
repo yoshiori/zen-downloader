@@ -238,6 +238,66 @@ RSpec.describe ZenDownloader::Client do
     end
   end
 
+  describe "#fetch_my_courses" do
+    def course_entry(id)
+      { "id" => id, "type" => "zen_univ", "title" => "Course #{id}", "selected" => true,
+        "progress" => { "total_count" => 15, "passed_count" => 15 } }
+    end
+
+    def page(total, *ids)
+      { "services" => [{ "total_course_count" => total, "courses" => ids.map { |id| course_entry(id) } }] }
+    end
+
+    # Answers each my_courses request by the offset in its URL.
+    def stub_pages(pages_by_offset)
+      requested = []
+      allow(mock_browser).to receive(:evaluate_async) do |script, _timeout|
+        offset = script[/offset=(\d+)/, 1].to_i
+        requested << offset
+        pages_by_offset.fetch(offset)
+      end
+      requested
+    end
+
+    before { allow(client).to receive(:logged_in?).and_return(true) }
+
+    it "returns the enrolled courses from a single page" do
+      stub_pages(0 => page(2, 11, 12))
+
+      courses = client.fetch_my_courses
+      expect(courses).to all(be_a(ZenDownloader::EnrolledCourse))
+      expect(courses.map { |c| [c.id, c.title] }).to eq([[11, "Course 11"], [12, "Course 12"]])
+    end
+
+    it "requests further pages until total_course_count courses are collected" do
+      requested = stub_pages(
+        0 => page(25, *(1..20).to_a),
+        20 => page(25, *(21..25).to_a)
+      )
+
+      expect(client.fetch_my_courses.map(&:id)).to eq((1..25).to_a)
+      expect(requested).to eq([0, 20])
+    end
+
+    it "stops at an empty page even if total_course_count was not reached" do
+      requested = stub_pages(
+        0 => page(30, *(1..20).to_a),
+        20 => page(30)
+      )
+
+      expect(client.fetch_my_courses.map(&:id)).to eq((1..20).to_a)
+      expect(requested).to eq([0, 20])
+    end
+
+    it "asks for the zen_univ service" do
+      allow(mock_browser).to receive(:evaluate_async).and_return(page(0))
+
+      client.fetch_my_courses
+      expect(mock_browser).to have_received(:evaluate_async)
+        .with(%r{/v3/dashboard/my_courses\?service=zen_univ&limit=20&offset=0}, anything)
+    end
+  end
+
   # API calls rely on the site cookies, which the browser only sends when the
   # fetch runs from a page on the site (not e.g. a file:// slide page).
   describe "API calls after the browser left the site" do
@@ -406,6 +466,29 @@ RSpec.describe ZenDownloader::ChapterInfo do
       expect(chapter_info.id).to eq("1146336121")
       expect(chapter_info.title).to eq("第1回 法とは何か")
     end
+
+    it "exposes the chapter progress" do
+      data = chapter_data.merge("progress" => { "total_count" => 2, "passed_count" => 2, "status" => "passed" })
+      expect(described_class.new(data).progress).to be_passed
+    end
+  end
+end
+
+RSpec.describe ZenDownloader::ChapterProgress do
+  it "parses the counts and status" do
+    progress = described_class.new({ "total_count" => 2, "passed_count" => 1, "status" => "ready" })
+    expect([progress.status, progress.passed_count, progress.total_count]).to eq(["ready", 1, 2])
+  end
+
+  # "passed" is the only finished status observed; ready covers both
+  # partly and not-yet-started chapters.
+  it "is passed only when the status is passed" do
+    expect(described_class.new({ "status" => "passed" })).to be_passed
+    expect(described_class.new({ "status" => "ready", "passed_count" => 2, "total_count" => 2 })).not_to be_passed
+  end
+
+  it "is not passed when the API sent no progress" do
+    expect(described_class.new(nil)).not_to be_passed
   end
 end
 
