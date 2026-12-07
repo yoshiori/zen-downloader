@@ -629,7 +629,9 @@ module ZenDownloader
       lesson = data["lesson"]
       @id = lesson["id"]
       @title = lesson["title"]
-      @length = lesson["length"]
+      # The recording starts before and ends after the scheduled lesson, so the
+      # archive duration is what ffmpeg will actually download.
+      @length = lesson.dig("archive", "second") || lesson["length"]
       @broadcast_status = lesson["broadcast_status"]
       @hls_url = extract_archive_hls_url(lesson)
       @references = (lesson["references"] || []).map do |ref|

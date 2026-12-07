@@ -100,6 +100,18 @@ RSpec.describe ZenDownloader::Lesson do
       expect(lesson.length).to eq(5400)
     end
 
+    it "uses the archive duration as length, since the recording runs longer than the lesson" do
+      lesson = lesson_with("broadcast_status" => "archive", "length" => 5400,
+                           "archive" => { "url" => { "hls" => hls }, "second" => 6240, "start_offset" => 600 })
+      expect(lesson.length).to eq(6240)
+    end
+
+    it "falls back to the scheduled length when the archive has no duration" do
+      lesson = lesson_with("broadcast_status" => "archive", "length" => 5400,
+                           "archive" => { "url" => { "hls" => hls } })
+      expect(lesson.length).to eq(5400)
+    end
+
     it "has no HLS URL before the lesson is archived" do
       lesson = lesson_with("broadcast_status" => "before_broadcast", "length" => 5400,
                            "archive" => { "url" => { "hls" => hls } })
