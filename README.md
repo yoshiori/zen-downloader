@@ -43,7 +43,7 @@ download_dir: ~/Videos/ZEN
 ./dl --no-exercises https://...     # Skip the exercise/report JSON dump
 
 # Live lesson archives
-./dl --no-trim-lessons https://...  # Keep the silent lead-in and trailing silence
+./dl --no-trim-lessons https://...  # Keep the lead-in, the break and the trailing silence
 ```
 
 Videos are saved as `NN_<title>.mp4`. The video segments (HLS) are
@@ -61,15 +61,22 @@ Live lessons (ライブ授業) are downloaded from their archive once it is
 published; a lesson that has no archive yet is skipped with a message and picked up by a later run.
 
 Lesson archives are recorded with dead air around the lecture: about 10
-minutes of silence before it and a few minutes after it. By default both
-are cut while downloading, without re-encoding (cuts fall on the 3-second
-segment boundaries). The lead-in ends at the archive's start offset from
-the lesson API, where the official player starts, and is not downloaded
-at all. The end is found with ffmpeg's `silencedetect`: a silence of at
-least 10 seconds that runs to the end of the recording is cut, keeping 2
-seconds after it starts. Silences in the middle (breaks) are kept. If the
-detection fails, or the silence would cover more than half the video,
-the end is kept and a warning is printed. After the downloads a line per
+minutes of silence before it and a few minutes after it, plus a 5-minute
+break ("review time") in the middle with quiet background music and no
+voice. By default all three are cut while downloading, without
+re-encoding (cuts fall on the 3-second segment boundaries, and only
+segments entirely inside a cut are dropped). The lead-in ends at the
+archive's start offset from the lesson API, where the official player
+starts, and is not downloaded at all. The rest is found by measuring the
+loudness (RMS) of each second of the audio with ffmpeg: speech is around
+-21 dB, the break music around -40 dB, so a second below -28 dB counts as
+quiet. A quiet stretch of at least 10 seconds that runs to the end of the
+recording is cut, keeping 2 seconds after it starts; any other quiet
+stretch of at least 60 seconds is cut, keeping 2 seconds at each side.
+This means any long quiet stretch is cut, not only the break: for
+example a silent exercise, or a broadcast outage. If the measurement
+fails, or the cuts would remove more than half of the video, only the
+lead-in is cut and a warning is printed. After the downloads a line per
 lesson says what was cut. `--no-trim-lessons` (for both `download` and
 `sync`) keeps the whole recording; on-demand videos are never trimmed,
 and neither are lessons that fall back to the direct ffmpeg download.

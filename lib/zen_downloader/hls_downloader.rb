@@ -12,42 +12,49 @@ module ZenDownloader
   #
   # Archived live lessons can also be trimmed, at segment boundaries and
   # without re-encoding: the lead-in before the lesson's start offset is
-  # never fetched, and a silence that runs to the end is cut before the remux.
+  # never fetched, and long quiet stretches (the break in the middle, the
+  # dead air at the end) are found in the fetched audio and cut before the
+  # remux.
   class HlsDownloader
     # The playlist uses a feature this class does not implement; the caller
     # should download the URL with ffmpeg directly instead.
     class UnsupportedPlaylist < Error; end
 
     # What to cut from a video. head_seconds: lead-in to drop (whole segments
-    # within it). trailing_silence: whether to cut a silence that runs to the end.
-    Trim = Struct.new(:head_seconds, :trailing_silence, keyword_init: true)
+    # within it). quiet_stretches: whether to cut the breaks and the trailing
+    # silence that QuietCuts finds in the audio.
+    Trim = Struct.new(:head_seconds, :quiet_stretches, keyword_init: true)
 
-    # Seconds actually cut, and why the end was kept when detection did not work.
-    TrimResult = Struct.new(:head_seconds, :tail_seconds, :warning, keyword_init: true) do
+    # Seconds actually cut (break_count: how many breaks), and why only the
+    # lead-in was cut when the quiet stretches could not be.
+    TrimResult = Struct.new(:head_seconds, :break_seconds, :break_count, :tail_seconds, :warning,
+                            keyword_init: true) do
       def summary
         cuts = []
         cuts << "#{head_seconds.round} s of lead-in" if head_seconds.positive?
+        cuts << "#{break_seconds.round} s of breaks (#{break_count})" if break_seconds.positive?
         cuts << "#{tail_seconds.round} s of trailing silence" if tail_seconds.positive?
-        text = cuts.empty? ? "nothing trimmed" : "trimmed #{cuts.join(' and ')}"
+        text = cuts.empty? ? "nothing trimmed" : "trimmed #{sentence(cuts)}"
         warning ? "#{text}; warning: #{warning}" : text
       end
+
+      private
+
+      def sentence(items)
+        items.size <= 2 ? items.join(" and ") : "#{items[0...-1].join(', ')} and #{items.last}"
+      end
     end
+
+    # The playlist left after cutting the quiet stretches, and what was cut.
+    QuietCut = Struct.new(:kept, :break_seconds, :break_count, :tail_seconds, :warning, keyword_init: true)
 
     TMPDIR_PREFIX = "zen_hls_"
     LOCAL_PLAYLIST_NAME = "local.m3u8"
     TEMP_OUTPUT_NAME = "output.mp4"
     COMPLETE = 1.0
 
-    # Shorter silences at the end are kept: a pause, not the dead air
-    # after the lecture (measured: 118-157 s).
-    MIN_TRAILING_SILENCE = 10
-    # Kept after the silence starts so the last word is not clipped.
-    TAIL_MARGIN = 2
-    # The silence_end ffmpeg prints at the end of the input can fall a little
-    # short of the playlist's #EXTINF total.
-    TRAILING_END_TOLERANCE = 3
-    # A "trailing silence" covering more than this much of the video means a
-    # mute or broken recording, not dead air; nothing is cut then.
+    # Quiet stretches covering more than this much of the fetched video mean
+    # a mute or broken recording, not breaks and dead air; nothing is cut then.
     MIN_KEPT_FRACTION = 0.5
 
     # A local playlist needs the file protocol, and segment names whose
@@ -84,62 +91,59 @@ module ZenDownloader
       end
     end
 
-    # Lists the silences in the audio of a local playlist with ffmpeg's
-    # silencedetect filter. Raises Error when ffmpeg fails or prints
-    # something it cannot read.
-    class FfmpegSilenceDetector
-      # Seconds as ffmpeg prints them; end is nil when the silence lasts to
-      # the end of the input and ffmpeg printed no silence_end for it.
-      Silence = Struct.new(:start, :end)
-
-      NOISE_THRESHOLD = "-50dB"
-      # Info level, since that is where silencedetect prints its findings.
-      GLOBAL_OPTIONS = ["-hide_banner", "-nostats", "-loglevel", "info"].freeze
-      SILENCE_LINE = /silence_(start|end):\s*([^\s|]+)/
+    # Measures the RMS level of each second of the audio of a local
+    # playlist with ffmpeg's astats filter. Raises Error when ffmpeg fails or
+    # prints something it cannot read.
+    class FfmpegLoudnessMeter
+      GLOBAL_OPTIONS = ["-nostdin", "-hide_banner", "-nostats", "-loglevel", "error"].freeze
+      LEVEL_KEY = "lavfi.astats.Overall.RMS_level"
+      # Resampled to 8 kHz and cut into 8000-sample frames, astats reports
+      # one level per second (about 3 s of work for a 92-minute lesson).
+      # ametadata prints it to stdout ("file=-").
+      FILTER = "aresample=8000,asetnsamples=n=8000:p=0,astats=metadata=1:reset=1," \
+               "ametadata=print:key=#{LEVEL_KEY}:file=-".freeze
+      LEVEL_LINE = /^#{Regexp.escape(LEVEL_KEY)}=(\S*)/
+      # astats prints this for a second of digital silence.
+      SILENCE_VALUE = "-inf"
       STDERR_EXCERPT_LINES = 3
 
-      def self.parse(stderr)
-        silences = []
-        stderr.to_s.scan(SILENCE_LINE) do |kind, value|
-          seconds = Float(value, exception: false)
-          raise Error, "unreadable silence_#{kind} value #{value.inspect} in ffmpeg's output" unless seconds&.finite?
+      # Levels in dB, one per second in order; -Infinity for digital silence.
+      def self.parse(stdout)
+        levels = stdout.to_s.scan(LEVEL_LINE).map do |(value)|
+          next -Float::INFINITY if value == SILENCE_VALUE
 
-          open = silences.last && silences.last.end.nil?
-          if kind == "start"
-            raise Error, "ffmpeg printed silence_start #{value} before the previous silence ended" if open
+          level = Float(value, exception: false)
+          raise Error, "unreadable loudness value #{value.inspect} in ffmpeg's output" unless level&.finite?
 
-            silences << Silence.new(seconds, nil)
-          else
-            raise Error, "ffmpeg printed silence_end #{value} without a silence_start" unless open
-
-            silences.last.end = seconds
-          end
+          level
         end
-        silences
+        raise Error, "ffmpeg printed no loudness values (is there an audio stream?)" if levels.empty?
+
+        levels
       end
 
       def command(playlist_path)
         ["ffmpeg", *GLOBAL_OPTIONS, *LOCAL_PLAYLIST_INPUT_OPTIONS, "-i", playlist_path,
-         "-vn", "-af", "silencedetect=noise=#{NOISE_THRESHOLD}:d=#{MIN_TRAILING_SILENCE}", "-f", "null", "-"]
+         "-vn", "-af", FILTER, "-f", "null", "-"]
       end
 
       def call(playlist_path)
-        _stdout, stderr, status = Open3.capture3(*command(playlist_path))
+        stdout, stderr, status = Open3.capture3(*command(playlist_path))
         unless status.success?
           excerpt = stderr.to_s.lines.last(STDERR_EXCERPT_LINES).join.strip
-          raise Error, "ffmpeg silencedetect failed (exit code: #{status.exitstatus.inspect}): #{excerpt}"
+          raise Error, "ffmpeg loudness measurement failed (exit code: #{status.exitstatus.inspect}): #{excerpt}"
         end
 
-        self.class.parse(stderr)
+        self.class.parse(stdout)
       end
     end
 
     def initialize(pool:, http: SegmentHttp.new, remuxer: FfmpegRemuxer.new,
-                   silence_detector: FfmpegSilenceDetector.new, tmp_root: nil)
+                   loudness_meter: FfmpegLoudnessMeter.new, tmp_root: nil)
       @pool = pool
       @http = http
       @remuxer = remuxer
-      @silence_detector = silence_detector
+      @loudness_meter = loudness_meter
       @tmp_root = tmp_root
     end
 
@@ -161,10 +165,9 @@ module ZenDownloader
         File.write(local_playlist, playlist.to_local)
         if trim
           head_seconds = full.duration - playlist.duration
-          kept, warning = trailing_silence_cut(playlist, local_playlist, trim, head_seconds)
-          File.write(local_playlist, kept.to_local) unless kept.equal?(playlist)
-          result = TrimResult.new(head_seconds: head_seconds, tail_seconds: playlist.duration - kept.duration,
-                                  warning: warning)
+          cut = quiet_cut(playlist, local_playlist, trim)
+          File.write(local_playlist, cut.kept.to_local) unless cut.kept.equal?(playlist)
+          result = TrimResult.new(head_seconds: head_seconds, **cut.to_h.except(:kept))
         end
 
         temp_output = File.join(dir, TEMP_OUTPUT_NAME)
@@ -206,47 +209,34 @@ module ZenDownloader
                    "the video was not saved and the next run retries it."
     end
 
-    # Returns [the playlist to remux, warning or nil]. Fails open: whatever
-    # goes wrong, the end of the video is kept rather than the video lost.
-    def trailing_silence_cut(playlist, local_playlist, trim, head_seconds)
-      return [playlist, nil] unless trim.trailing_silence
+    # Fails open: whatever goes wrong, the video is kept whole after the
+    # lead-in rather than lost. The measured times count from the start of
+    # the head-trimmed local playlist (ffmpeg shifts its first segment to 0;
+    # checked on real segments), the same clock as drop_within.
+    def quiet_cut(playlist, local_playlist, trim)
+      return uncut(playlist) unless trim.quiet_stretches
+
+      plan = QuietCuts.plan(@loudness_meter.call(local_playlist))
+      kept = playlist.drop_within(plan.intervals)
+      return uncut(playlist) if kept.equal?(playlist)
 
       duration = playlist.duration
-      silence_start = trailing_silence_start(@silence_detector.call(local_playlist), duration, head_seconds)
-      return [playlist, nil] unless silence_start
-
-      cut_at = silence_start + TAIL_MARGIN
-      if cut_at < duration * MIN_KEPT_FRACTION
-        return [playlist, "the trailing silence starts at #{silence_start.round} s of #{duration.round} s and " \
-                          "would cut more than half of the video, so the end was kept; check the recording"]
+      if kept.duration < duration * MIN_KEPT_FRACTION
+        return uncut(playlist, "the quiet stretches would cut #{(duration - kept.duration).round} s of " \
+                               "#{duration.round} s, more than half of the video, so only the lead-in was cut; " \
+                               "check the recording")
       end
 
-      [playlist.keep_starting_before(cut_at), nil]
+      without_breaks = playlist.drop_within(plan.breaks)
+      QuietCut.new(kept: kept, break_seconds: duration - without_breaks.duration,
+                   break_count: plan.breaks.count { |interval| !playlist.drop_within([interval]).equal?(playlist) },
+                   tail_seconds: without_breaks.duration - kept.duration, warning: nil)
     rescue Error => e
-      [playlist, "silence detection failed, so the end was kept: #{e.message}"]
+      uncut(playlist, "loudness measurement failed, so only the lead-in was cut: #{e.message}")
     end
 
-    # Start (in playlist seconds) of a silence that reaches the end of the
-    # playlist and is long enough to cut, or nil. Only the last silence can
-    # reach the end, so a break in the middle of the lecture is never cut.
-    def trailing_silence_start(silences, duration, head_seconds)
-      last = silences.last
-      return nil unless last
-
-      start = playlist_seconds(last.start, head_seconds)
-      ends = last.end ? playlist_seconds(last.end, head_seconds) : duration
-      return nil if ends < duration - TRAILING_END_TOLERANCE
-      return nil if ends - start < MIN_TRAILING_SILENCE
-
-      start
-    end
-
-    # silencedetect times count from the start of the local playlist: ffmpeg
-    # shifts the first kept segment to 0 even though its MPEG-TS timestamps
-    # start at about head_seconds (checked on real segments). Kept as one
-    # place to change if a demuxer ever reports the stream timestamps.
-    def playlist_seconds(detected_seconds, _head_seconds)
-      detected_seconds
+    def uncut(playlist, warning = nil)
+      QuietCut.new(kept: playlist, break_seconds: 0, break_count: 0, tail_seconds: 0, warning: warning)
     end
   end
 end

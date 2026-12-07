@@ -8,7 +8,7 @@ require "unicode/display_width"
 
 module ZenDownloader
   class CLI < Thor
-    TRIM_LESSONS_DESC = "Cut the silent lead-in and trailing silence of live lesson archives " \
+    TRIM_LESSONS_DESC = "Cut the silent lead-in, the break and the trailing silence of live lesson archives " \
                         "(use --no-trim-lessons to keep the whole recording)"
 
     desc "version", "Show version"
@@ -307,10 +307,11 @@ module ZenDownloader
       end
     end
 
-    # The lead-in ends where the official player starts; the trailing
-    # silence is not in the API (lectures overrun), so it is detected.
+    # The lead-in ends where the official player starts; the break and the
+    # trailing silence are not in the API (lectures overrun), so they are
+    # detected in the audio.
     def lesson_trim(lesson)
-      HlsDownloader::Trim.new(head_seconds: lesson.start_offset, trailing_silence: true)
+      HlsDownloader::Trim.new(head_seconds: lesson.start_offset, quiet_stretches: true)
     end
 
     def skip_video_without_hls(section, video_info, label, result)

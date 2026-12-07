@@ -188,12 +188,12 @@ end
         allow(client).to receive(:fetch_lesson).and_return(lesson(hls_url: "https://x/l.m3u8"))
       end
 
-      it "trims the lesson from its start offset and its trailing silence, and leaves the movie alone" do
+      it "trims the lesson from its start offset and its quiet stretches, and leaves the movie alone" do
         tasks = nil
         Dir.mktmpdir { |dir| expect { tasks = queued_tasks(chapter, dir) }.to output.to_stdout }
         expect(tasks.map { |t| t[:trim] }).to eq([
           nil,
-          ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, trailing_silence: true)
+          ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, quiet_stretches: true)
         ])
       end
 
@@ -560,7 +560,7 @@ RSpec.describe ZenDownloader::CLI, "video download" do
   let(:pool) { instance_double(ZenDownloader::SegmentPool, shutdown: nil) }
   let(:hls) { instance_double(ZenDownloader::HlsDownloader) }
   let(:url) { "https://example.com/master.m3u8" }
-  let(:trim) { ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, trailing_silence: true) }
+  let(:trim) { ZenDownloader::HlsDownloader::Trim.new(head_seconds: 600, quiet_stretches: true) }
 
   describe "#download_with_progress (private)" do
     before do
@@ -575,7 +575,8 @@ RSpec.describe ZenDownloader::CLI, "video download" do
     end
 
     it "passes the trim on and returns what was trimmed" do
-      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, tail_seconds: 150, warning: nil)
+      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, break_seconds: 300, break_count: 1,
+                                                             tail_seconds: 150, warning: nil)
       allow(hls).to receive(:download).with(url, "/out/01.mp4", trim: trim).and_return(trimmed)
       expect(cli.send(:download_with_progress, url, "/out/01.mp4", 60, segment_pool: pool, trim: trim)).to eq(trimmed)
     end
@@ -639,11 +640,13 @@ RSpec.describe ZenDownloader::CLI, "video download" do
 
     it "prints what was trimmed from each lesson once the progress bars are done" do
       allow(ZenDownloader::SegmentPool).to receive(:new).and_return(pool)
-      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, tail_seconds: 153, warning: nil)
+      trimmed = ZenDownloader::HlsDownloader::TrimResult.new(head_seconds: 600, break_seconds: 300, break_count: 1,
+                                                             tail_seconds: 153, warning: nil)
       allow(cli).to receive(:download_with_progress) { |*_, trim:, **| trim && trimmed }
 
+      line = "  - 2.mp4: trimmed 600 s of lead-in, 300 s of breaks (1) and 153 s of trailing silence"
       expect { cli.send(:download_parallel, [task(1), task(2, trim: trim)], 2) }
-        .to output(/\nTrimmed lesson silence:\n  - 2\.mp4: trimmed 600 s of lead-in and 153 s of trailing silence\n\z/)
+        .to output(/\nTrimmed lesson silence:\n#{Regexp.escape(line)}\n\z/)
         .to_stdout_from_any_process
       expect(cli).to have_received(:download_with_progress).with(url, "/out/2.mp4", 60, segment_pool: pool, trim: trim)
       expect(cli).to have_received(:download_with_progress).with(url, "/out/1.mp4", 60, segment_pool: pool, trim: nil)
