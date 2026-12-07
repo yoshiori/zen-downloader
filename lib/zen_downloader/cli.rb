@@ -310,14 +310,14 @@ module ZenDownloader
         return
       end
 
-      result, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: seen_signatures)
-      if result == :duplicate
+      outcome, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: seen_signatures)
+      if outcome == :duplicate
         puts "#{label} - same material as an earlier section, skipping..."
         return
       end
 
       seen_signatures << signature
-      puts "#{label} - saved #{filename} (#{result})"
+      puts "#{label} - saved #{filename} (#{outcome})"
     rescue StandardError => e
       puts "#{label} - failed: #{e.message}"
       result.add_issue(:reference_failed, section.title, e.message)
