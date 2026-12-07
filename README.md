@@ -51,7 +51,8 @@ Reference materials (handouts/slides) are downloaded as PDF by default,
 alongside the videos. Slide-deck references become one slide per page;
 HTML document references are captured via the browser's print-to-PDF.
 Within a chapter, materials shared by multiple sections are downloaded
-only once.
+only once, also when a chapter is downloaded again (a re-run opens the
+already saved materials once to recognise them).
 
 Confirmation exercises (確認テスト) and reports (確認レポート) are saved as
 `NN_<title>.json` next to the videos. Each file captures the question

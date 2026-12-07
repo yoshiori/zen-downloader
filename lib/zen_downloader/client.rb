@@ -211,18 +211,7 @@ module ZenDownloader
     # skipped (the same document is often linked from every section of a
     # chapter); the caller can collect signatures to dedupe across sections.
     def render_reference_to_pdf(reference, output_path, skip_signatures: [])
-      ensure_logged_in
-      start_browser
-
-      navigate(reference.url)
-      wait_for_page_load
-      scroll_to_load_lazy_content
-
-      info = collect_reference_page_info
-      signature = ReferenceRenderer.content_signature(
-        images: info["images"],
-        text_length: info["textLength"]
-      )
+      info, signature = open_reference_page(reference)
       return [:duplicate, signature] if skip_signatures.include?(signature)
 
       type = ReferenceRenderer.detect_type(
@@ -239,6 +228,12 @@ module ZenDownloader
       end
 
       [type, signature]
+    end
+
+    # The content signature render_reference_to_pdf would compute, without
+    # writing anything: lets a re-run learn what an already saved PDF holds.
+    def reference_signature(reference)
+      open_reference_page(reference).last
     end
 
     def logged_in?
@@ -423,6 +418,23 @@ module ZenDownloader
 
     # Snapshot the rendered reference page: its asset URLs, the private slide
     # images (with natural dimensions), and how much body text it carries.
+    # Returns [page_info, content_signature] once the lazy content is loaded.
+    def open_reference_page(reference)
+      ensure_logged_in
+      start_browser
+
+      navigate(reference.url)
+      wait_for_page_load
+      scroll_to_load_lazy_content
+
+      info = collect_reference_page_info
+      signature = ReferenceRenderer.content_signature(
+        images: info["images"],
+        text_length: info["textLength"]
+      )
+      [info, signature]
+    end
+
     def collect_reference_page_info
       @browser.evaluate(<<~JS)
         (() => ({

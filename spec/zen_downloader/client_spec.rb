@@ -347,6 +347,41 @@ RSpec.describe ZenDownloader::Client do
     end
   end
 
+  describe "reference content signatures" do
+    let(:reference) { ZenDownloader::Reference.new(title: "Slides", url: "https://example.com/ref") }
+    let(:page_info) do
+      { "assets" => [], "textLength" => 42,
+        "images" => [{ "src" => "https://cdn-private.nnn.ed.nico/a/slide1.png?sig=x", "w" => 1, "h" => 1 }] }
+    end
+    let(:expected_signature) do
+      ZenDownloader::ReferenceRenderer.content_signature(images: page_info["images"], text_length: 42)
+    end
+
+    before do
+      allow(client).to receive(:logged_in?).and_return(true)
+      allow(client).to receive(:navigate)
+      allow(client).to receive(:wait_for_page_load)
+      allow(client).to receive(:scroll_to_load_lazy_content)
+      allow(client).to receive(:build_pdf_from_slides)
+      allow(client).to receive(:print_page_to_pdf)
+      allow(mock_browser).to receive(:evaluate).and_return(page_info)
+    end
+
+    it "computes the signature after loading the whole page, without writing a PDF" do
+      expect(client.reference_signature(reference)).to eq(expected_signature)
+      expect(client).to have_received(:navigate).with("https://example.com/ref")
+      expect(client).to have_received(:scroll_to_load_lazy_content)
+      expect(client).not_to have_received(:build_pdf_from_slides)
+      expect(client).not_to have_received(:print_page_to_pdf)
+    end
+
+    it "gives the signature that rendering compares against" do
+      signature = client.reference_signature(reference)
+      expect(client.render_reference_to_pdf(reference, "/unused.pdf", skip_signatures: [signature]))
+        .to eq([:duplicate, signature])
+    end
+  end
+
   describe "#fetch_movie_info caching" do
     let(:movie_id) { "999" }
     let(:movie_data) { { "id" => movie_id, "title" => "M", "videos" => [], "references" => [] } }

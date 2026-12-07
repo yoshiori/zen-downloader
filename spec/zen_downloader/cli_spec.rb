@@ -351,3 +351,122 @@ RSpec.describe ZenDownloader::CLI, "#sync" do
     expect(status).to eq(1)
   end
 end
+
+# Identical materials are saved once per chapter. A re-run must keep it that
+# way even though the PDF that was kept is skipped as "already exists".
+RSpec.describe ZenDownloader::CLI, "reference deduplication across runs" do
+  let(:cli) { described_class.new }
+  let(:client) { instance_double(ZenDownloader::Client) }
+  let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
+  let(:rendered) { [] }
+  let(:signature_checks) { [] }
+  # URL => content; equal content means the same document.
+  let(:contents) { { "u1" => "doc", "u2" => "doc", "u3" => "doc" } }
+
+  let(:chapter) do
+    ZenDownloader::Chapter.new(
+      { "chapter" => { "id" => "ch", "title" => "Ch", "sections" => contents.keys.each_with_index.map do |_url, i|
+        { "id" => "m#{i + 1}", "title" => "Movie #{i + 1}", "resource_type" => "movie" }
+      end } },
+      "c", "Course"
+    )
+  end
+
+  before do
+    chapter.sections.zip(contents.keys).each do |section, url|
+      allow(client).to receive(:fetch_section_references).with("c", "ch", section)
+        .and_return([ZenDownloader::Reference.new(title: section.title, url: url)])
+    end
+    allow(client).to receive(:render_reference_to_pdf) do |reference, path, skip_signatures:|
+      signature = contents.fetch(reference.url)
+      next [:duplicate, signature] if skip_signatures.include?(signature)
+
+      rendered << File.basename(path)
+      File.write(path, "pdf")
+      [:html, signature]
+    end
+    allow(client).to receive(:reference_signature) do |reference|
+      signature_checks << reference.url
+      contents.fetch(reference.url)
+    end
+  end
+
+  def run_in(dir)
+    cli.send(:download_references, client, "c", "ch", chapter, dir, result)
+  end
+
+  it "saves a document shared by several sections once on the first run" do
+    Dir.mktmpdir do |dir|
+      expect { run_in(dir) }.to output(/Movie 2 - same material as an earlier section, skipping/).to_stdout
+      expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+    end
+    expect(signature_checks).to be_empty
+    expect(result).to be_complete
+  end
+
+  it "does not save the shared document again on a re-run" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+      expect { run_in(dir) }
+        .to output(/Checking 1 existing reference PDF.*Movie 2 - same material as an earlier section/m).to_stdout
+      expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+    end
+    expect(rendered).to be_empty
+    expect(signature_checks).to eq(["u1"])
+    expect(result).to be_complete
+  end
+
+  context "when every reference already has its own file" do
+    let(:contents) { { "u1" => "a", "u2" => "b" } }
+
+    it "opens no reference page" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+        File.write(File.join(dir, "02_Movie_2.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/02_Movie_2.pdf already exists, skipping/).to_stdout
+      end
+      expect(signature_checks).to be_empty
+      expect(rendered).to be_empty
+      expect(result).to be_complete
+    end
+  end
+
+  context "when a later reference is a new document" do
+    let(:contents) { { "u1" => "doc", "u2" => "doc", "u3" => "other" } }
+
+    it "renders and saves only the new one" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/Movie 3 - saved 03_Movie_3.pdf/).to_stdout
+        expect(Dir.children(dir).sort).to eq(["01_Movie_1.pdf", "03_Movie_3.pdf"])
+      end
+      expect(signature_checks).to eq(["u1"])
+      expect(result).to be_complete
+    end
+  end
+
+  # Without the kept PDF's signature a missing reference may be a duplicate
+  # or new; saving it could litter the folder, so nothing is rendered and the
+  # issues keep sync from marking the chapter until a later run succeeds.
+  context "when checking an existing PDF fails" do
+    before do
+      allow(client).to receive(:reference_signature).and_raise(Ferrum::TimeoutError)
+    end
+
+    it "records issues and renders nothing" do
+      Dir.mktmpdir do |dir|
+        File.write(File.join(dir, "01_Movie_1.pdf"), "pdf")
+
+        expect { run_in(dir) }.to output(/Movie 1 - could not check 01_Movie_1.pdf.*Movie 2 - not saved/m).to_stdout
+        expect(Dir.children(dir)).to eq(["01_Movie_1.pdf"])
+      end
+      expect(rendered).to be_empty
+      expect(result.issues.map { |i| [i.kind, i.section_title] }).to eq([
+        [:reference_failed, "Movie 1"], [:reference_failed, "Movie 2"], [:reference_failed, "Movie 3"]
+      ])
+    end
+  end
+end

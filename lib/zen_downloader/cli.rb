@@ -318,7 +318,7 @@ module ZenDownloader
       end
 
       puts "Downloading reference materials..."
-      seen_signatures = []
+      dedup = ReferenceDedup.new([], [], false)
       sections.each_with_index do |section, i|
         label = "[#{i + 1}/#{sections.length}] #{section.title}"
         begin
@@ -335,31 +335,69 @@ module ZenDownloader
         end
 
         references.each_with_index do |reference, j|
-          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, seen_signatures, result)
+          download_reference(reference, section, i + 1, j, references.length, chapter_dir, label, client, dedup, result)
         end
       end
     end
 
-    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, seen_signatures, result)
+    # Deduplication state of one chapter's references. seen: signatures of
+    # the PDFs saved or found so far. pending: references whose PDF already
+    # exists but whose signature is not known yet. unchecked: a pending
+    # signature could not be computed.
+    ReferenceDedup = Struct.new(:seen, :pending, :unchecked)
+    PendingReference = Struct.new(:reference, :section, :filename, :label)
+
+    def download_reference(reference, section, index, ref_index, ref_count, chapter_dir, label, client, dedup, result)
       filename = OutputLayout.reference_filename(index, section.title, ref_index, ref_count)
       output_path = File.join(chapter_dir, filename)
 
       if File.exist?(output_path)
         puts "#{label} - #{filename} already exists, skipping..."
+        # Its signature only matters if a later reference has to be rendered,
+        # so a chapter whose PDFs all exist costs no page loads.
+        dedup.pending << PendingReference.new(reference, section, filename, label)
         return
       end
 
-      outcome, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: seen_signatures)
+      check_existing_references(client, dedup, result)
+      if dedup.unchecked
+        # Rendering without knowing what the kept PDFs contain could save a
+        # duplicate; leave it to a later run (the issue keeps sync from
+        # marking the chapter complete).
+        puts "#{label} - not saved: an existing PDF of this chapter could not be checked, a later run will retry..."
+        result.add_issue(:reference_failed, section.title, "skipped: an existing reference PDF could not be checked")
+        return
+      end
+
+      outcome, signature = client.render_reference_to_pdf(reference, output_path, skip_signatures: dedup.seen)
       if outcome == :duplicate
         puts "#{label} - same material as an earlier section, skipping..."
         return
       end
 
-      seen_signatures << signature
+      dedup.seen << signature
       puts "#{label} - saved #{filename} (#{outcome})"
     rescue StandardError => e
       puts "#{label} - failed: #{e.message}"
       result.add_issue(:reference_failed, section.title, e.message)
+    end
+
+    # Learns the signatures of PDFs saved by an earlier run, so a reference
+    # that was skipped as a duplicate then is recognised again now.
+    def check_existing_references(client, dedup, result)
+      return if dedup.pending.empty?
+
+      puts "Checking #{dedup.pending.length} existing reference PDF(s) so the same material is not saved twice " \
+           "(opens each page, a few seconds each)..."
+      dedup.pending.each do |pending|
+        signature = client.reference_signature(pending.reference)
+        dedup.seen << signature unless dedup.seen.include?(signature)
+      rescue StandardError => e
+        puts "#{pending.label} - could not check #{pending.filename}: #{e.message}"
+        result.add_issue(:reference_failed, pending.section.title, "checking the existing PDF failed: #{e.message}")
+        dedup.unchecked = true
+      end
+      dedup.pending.clear
     end
 
     def download_exercises(client, chapter, chapter_dir, result)
