@@ -241,11 +241,10 @@ module ZenDownloader
       start
     end
 
-    # ASSUMPTION (not verified against real ffmpeg yet): silencedetect times
-    # count from the start of the local playlist, i.e. ffmpeg shifts the
-    # first kept segment to 0 even though its MPEG-TS timestamps start at
-    # about head_seconds. If ffmpeg turns out to print the original stream
-    # timestamps, return `detected_seconds - head_seconds` instead.
+    # silencedetect times count from the start of the local playlist: ffmpeg
+    # shifts the first kept segment to 0 even though its MPEG-TS timestamps
+    # start at about head_seconds (checked on real segments). Kept as one
+    # place to change if a demuxer ever reports the stream timestamps.
     def playlist_seconds(detected_seconds, _head_seconds)
       detected_seconds
     end
