@@ -8,6 +8,9 @@ require "unicode/display_width"
 
 module ZenDownloader
   class CLI < Thor
+    TRIM_LESSONS_DESC = "Cut the silent lead-in and trailing silence of live lesson archives " \
+                        "(use --no-trim-lessons to keep the whole recording)"
+
     desc "version", "Show version"
     def version
       puts "zen-downloader #{VERSION}"
@@ -94,6 +97,7 @@ module ZenDownloader
                             desc: "Download only reference PDFs (skip videos)"
     option :exercises, type: :boolean, default: true,
                        desc: "Save confirmation exercises/reports as JSON (use --no-exercises to skip)"
+    option :trim_lessons, type: :boolean, default: true, desc: TRIM_LESSONS_DESC
     def download(url)
       config = Config.new
       client = Client.new(config)
@@ -125,13 +129,15 @@ module ZenDownloader
     option :output, aliases: "-o", desc: "Output directory"
     option :parallel, aliases: "-p", type: :numeric, default: 6, desc: "Number of parallel downloads"
     option :dry_run, type: :boolean, default: false, desc: "Only list the chapters that would be downloaded"
+    option :trim_lessons, type: :boolean, default: true, desc: TRIM_LESSONS_DESC
     def sync
       config = Config.new
       client = Client.new(config)
       output_dir = File.expand_path(options[:output] || config.download_dir)
       download = lambda do |chapter|
         download_fetched_chapter(client, chapter, output_dir, options[:parallel],
-                                 references: true, references_only: false, exercises: true)
+                                 references: true, references_only: false, exercises: true,
+                                 trim_lessons: options.fetch(:trim_lessons, true))
       end
 
       report = Sync.new(client: client, output_dir: output_dir, download: download).run(dry_run: options[:dry_run])
@@ -216,7 +222,8 @@ module ZenDownloader
     def download_fetched_chapter(client, chapter, output_dir, parallel_count,
                                  references: options[:references],
                                  references_only: options[:references_only],
-                                 exercises: options[:exercises])
+                                 exercises: options[:exercises],
+                                 trim_lessons: options.fetch(:trim_lessons, true))
       result = ChapterDownloadResult.new(chapter_id: chapter.id, chapter_title: chapter.title)
 
       chapter_dir = OutputLayout.chapter_dir(output_dir, chapter.course_title, chapter.title)
@@ -225,7 +232,9 @@ module ZenDownloader
       puts "Chapter: #{chapter.title}"
       puts "Output: #{chapter_dir}"
 
-      download_videos(client, chapter, chapter_dir, parallel_count, result) unless references_only
+      unless references_only
+        download_videos(client, chapter, chapter_dir, parallel_count, result, trim_lessons: trim_lessons)
+      end
 
       if references || references_only
         download_references(client, chapter.course_id, chapter.id, chapter, chapter_dir, result)
@@ -235,7 +244,7 @@ module ZenDownloader
       result
     end
 
-    def download_videos(client, chapter, chapter_dir, parallel_count, result)
+    def download_videos(client, chapter, chapter_dir, parallel_count, result, trim_lessons: true)
       course_id = chapter.course_id
       chapter_id = chapter.id
 
@@ -272,7 +281,8 @@ module ZenDownloader
           hls_url: video_info.hls_url,
           output_path: output_path,
           filename: filename,
-          duration: video_info.length || 0
+          duration: video_info.length || 0,
+          trim: (lesson_trim(video_info) if section.lesson? && trim_lessons)
         }
       end
 
@@ -295,6 +305,12 @@ module ZenDownloader
       else
         client.fetch_movie_info(course_id, chapter_id, section.id)
       end
+    end
+
+    # The lead-in ends where the official player starts; the trailing
+    # silence is not in the API (lectures overrun), so it is detected.
+    def lesson_trim(lesson)
+      HlsDownloader::Trim.new(head_seconds: lesson.start_offset, trailing_silence: true)
     end
 
     def skip_video_without_hls(section, video_info, label, result)
@@ -473,6 +489,7 @@ module ZenDownloader
       segment_pool = SegmentPool.new
 
       errors = []
+      trimmed = []
       mutex = Mutex.new
 
       threads = parallel_count.times.map do
@@ -482,10 +499,11 @@ module ZenDownloader
             bar = bar_info[:bar]
 
             begin
-              download_with_progress(task[:hls_url], task[:output_path], task[:duration],
-                                     segment_pool: segment_pool) do |fraction|
+              trim_result = download_with_progress(task[:hls_url], task[:output_path], task[:duration],
+                                                   segment_pool: segment_pool, trim: task[:trim]) do |fraction|
                 bar.current = (fraction * bar.total).floor
               end
+              mutex.synchronize { trimmed << [task, trim_result] } if trim_result
               bar.current = bar.total
               bar.finish
             rescue StandardError => e
@@ -502,6 +520,8 @@ module ZenDownloader
       segment_pool.shutdown
 
       puts ""
+      # Printed after the bars, since a line printed while they redraw garbles them.
+      print_trimmed(trimmed)
       unless errors.empty?
         puts "Failed downloads:"
         errors.each do |err|
@@ -509,6 +529,15 @@ module ZenDownloader
         end
       end
       errors
+    end
+
+    def print_trimmed(trimmed)
+      return if trimmed.empty?
+
+      puts "Trimmed lesson silence:"
+      trimmed.sort_by { |task, _| task[:index] }.each do |task, trim_result|
+        puts "  - #{task[:filename]}: #{trim_result.summary}"
+      end
     end
 
     def truncate_title(title, max_length)
@@ -523,12 +552,15 @@ module ZenDownloader
       padding > 0 ? str + (" " * padding) : str
     end
 
-    # Yields the fraction of the video done (0.0..1.0).
-    def download_with_progress(hls_url, output_path, duration, segment_pool:, &on_progress)
-      HlsDownloader.new(pool: segment_pool).download(hls_url, output_path, &on_progress)
+    # Yields the fraction of the video done (0.0..1.0). Returns the
+    # HlsDownloader::TrimResult when trim was given and applied, else nil.
+    def download_with_progress(hls_url, output_path, duration, segment_pool:, trim: nil, &on_progress)
+      HlsDownloader.new(pool: segment_pool).download(hls_url, output_path, trim: trim, &on_progress)
     rescue HlsDownloader::UnsupportedPlaylist => e
-      puts "#{File.basename(output_path)}: #{e.message}; falling back to a direct ffmpeg download (slower)"
+      slower = trim ? "slower, silence not trimmed" : "slower"
+      puts "#{File.basename(output_path)}: #{e.message}; falling back to a direct ffmpeg download (#{slower})"
       download_with_ffmpeg(hls_url, output_path, duration, &on_progress)
+      nil
     end
 
     # Lets ffmpeg fetch the HLS URL itself, one segment at a time. Kept for
