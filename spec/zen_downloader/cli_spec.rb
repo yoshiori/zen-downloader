@@ -128,6 +128,98 @@ RSpec.describe ZenDownloader::CLI do
     end
   end
 
+  # Archived live lessons are downloaded like movies; their HLS URL comes from
+  # the lesson API instead of the movie API.
+  describe "video sections" do
+    let(:client) { instance_double(ZenDownloader::Client) }
+    let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
+
+    def chapter_with(*sections)
+      ZenDownloader::Chapter.new({ "chapter" => { "id" => "ch", "title" => "Ch", "sections" => sections } }, "c", "Course")
+    end
+
+    def lesson(hls_url:, broadcast_status: "archive", length: 5400)
+      instance_double(ZenDownloader::Lesson, hls_url: hls_url, broadcast_status: broadcast_status, length: length)
+    end
+
+    def movie(hls_url:, length: 60)
+      instance_double(ZenDownloader::MovieInfo, hls_url: hls_url, length: length)
+    end
+
+    def queued_tasks(chapter, dir)
+      tasks = nil
+      allow(cli).to receive(:download_parallel) { |t, _| tasks = t; [] }
+      cli.send(:download_videos, client, chapter, dir, 1, result)
+      tasks
+    end
+
+    it "downloads an archived lesson from the lesson API, numbered among the chapter's videos" do
+      chapter = chapter_with(
+        { "id" => "m1", "title" => "Intro movie", "resource_type" => "movie" },
+        { "id" => "l1", "title" => "Live lesson", "resource_type" => "lesson", "broadcast_status" => "archive" },
+        { "id" => "r1", "title" => "Report", "resource_type" => "report" }
+      )
+      allow(client).to receive(:fetch_movie_info).with("c", "ch", "m1").and_return(movie(hls_url: "https://x/m.m3u8"))
+      allow(client).to receive(:fetch_lesson).with("c", "ch", "l1").and_return(lesson(hls_url: "https://x/l.m3u8"))
+
+      tasks = nil
+      Dir.mktmpdir do |dir|
+        expect { tasks = queued_tasks(chapter, dir) }.to output(/Downloading 2 videos/).to_stdout
+        expect(tasks.map { |t| [t[:filename], t[:hls_url], t[:duration], t[:index], t[:total]] }).to eq([
+          ["01_Intro_movie.mp4", "https://x/m.m3u8", 60, 1, 2],
+          ["02_Live_lesson.mp4", "https://x/l.m3u8", 5400, 2, 2]
+        ])
+        expect(tasks.last[:output_path]).to eq(File.join(dir, "02_Live_lesson.mp4"))
+      end
+      expect(client).not_to have_received(:fetch_movie_info).with("c", "ch", "l1")
+      expect(result).to be_complete
+    end
+
+    it "numbers a movie-only chapter exactly as before" do
+      chapter = chapter_with(
+        { "id" => "m1", "title" => "First", "resource_type" => "movie" },
+        { "id" => "e1", "title" => "Quiz", "resource_type" => "exercise" },
+        { "id" => "m2", "title" => "Second", "resource_type" => "movie" }
+      )
+      allow(client).to receive(:fetch_movie_info).and_return(movie(hls_url: "https://x/m.m3u8"))
+
+      tasks = nil
+      Dir.mktmpdir do |dir|
+        expect { tasks = queued_tasks(chapter, dir) }.to output.to_stdout
+      end
+      expect(tasks.map { |t| [t[:filename], t[:index], t[:total]] })
+        .to eq([["01_First.mp4", 1, 2], ["02_Second.mp4", 2, 2]])
+    end
+
+    it "skips a lesson without an archive yet and records it so a later run retries" do
+      chapter = chapter_with(
+        { "id" => "l1", "title" => "Upcoming", "resource_type" => "lesson", "broadcast_status" => "before_open" }
+      )
+      allow(client).to receive(:fetch_lesson).and_return(lesson(hls_url: nil, broadcast_status: "before_open"))
+
+      tasks = :not_called
+      Dir.mktmpdir do |dir|
+        expect { tasks = queued_tasks(chapter, dir) }
+          .to output(%r{\[1/1\] Upcoming - Archive video not available yet \(broadcast_status: before_open\).*later run}).to_stdout
+        expect(Dir.children(dir)).to be_empty
+      end
+      expect(tasks).to be_nil
+      expect(result.issues.map(&:to_h))
+        .to eq([{ kind: :no_archive, section_title: "Upcoming", detail: "broadcast_status: before_open" }])
+    end
+
+    it "skips a locked lesson like a locked movie" do
+      chapter = chapter_with({ "id" => "l1", "title" => "Gated", "resource_type" => "lesson" })
+      allow(client).to receive(:fetch_lesson).and_raise(ZenDownloader::SectionLockedError, "locked")
+
+      Dir.mktmpdir do |dir|
+        expect { cli.send(:download_videos, client, chapter, dir, 1, result) }
+          .to output(/Gated - Not unlocked yet, skipping/).to_stdout
+      end
+      expect(result.issues.map { |i| [i.kind, i.section_title] }).to eq([[:locked, "Gated"]])
+    end
+  end
+
   # The sync command needs to know a chapter is not fully downloaded, so every
   # skip or failure that a later run could fix is recorded, not only printed.
   describe "issues recorded while downloading a chapter" do

@@ -202,37 +202,38 @@ module ZenDownloader
 
       # Prepare download tasks
       tasks = []
-      chapter.movies.each_with_index do |movie, i|
+      sections = chapter.video_sections
+      sections.each_with_index do |section, i|
+        label = "[#{i + 1}/#{sections.length}] #{section.title}"
         begin
-          movie_info = client.fetch_movie_info(course_id, chapter_id, movie.id)
+          video_info = fetch_video_info(client, course_id, chapter_id, section)
         rescue SectionLockedError
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - #{LOCKED_SKIP_MESSAGE}"
-          result.add_issue(:locked, movie.title)
+          puts "#{label} - #{LOCKED_SKIP_MESSAGE}"
+          result.add_issue(:locked, section.title)
           next
         end
 
-        unless movie_info.hls_url
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - No HLS URL, skipping..."
-          result.add_issue(:no_hls_url, movie.title)
+        unless video_info.hls_url
+          skip_video_without_hls(section, video_info, label, result)
           next
         end
 
-        filename = format("%02d_%s.mp4", i + 1, sanitize_filename(movie.title))
+        filename = format("%02d_%s.mp4", i + 1, sanitize_filename(section.title))
         output_path = File.join(chapter_dir, filename)
 
         if File.exist?(output_path)
-          puts "[#{i + 1}/#{chapter.movies.length}] #{movie.title} - Already exists, skipping..."
+          puts "#{label} - Already exists, skipping..."
           next
         end
 
         tasks << {
           index: i + 1,
-          total: chapter.movies.length,
-          title: movie.title,
-          hls_url: movie_info.hls_url,
+          total: sections.length,
+          title: section.title,
+          hls_url: video_info.hls_url,
           output_path: output_path,
           filename: filename,
-          duration: movie_info.length || 0
+          duration: video_info.length || 0
         }
       end
 
@@ -244,6 +245,28 @@ module ZenDownloader
           result.add_issue(:video_failed, err[:task][:title], err[:error].message)
         end
         puts "Downloads completed!"
+      end
+    end
+
+    # Both MovieInfo and Lesson answer hls_url and length. Each fetch is
+    # memoized by the client, so the reference phase reuses it.
+    def fetch_video_info(client, course_id, chapter_id, section)
+      if section.lesson?
+        client.fetch_lesson(course_id, chapter_id, section.id)
+      else
+        client.fetch_movie_info(course_id, chapter_id, section.id)
+      end
+    end
+
+    def skip_video_without_hls(section, video_info, label, result)
+      if section.lesson?
+        status = "broadcast_status: #{video_info.broadcast_status}"
+        puts "#{label} - Archive video not available yet (#{status}), skipping; " \
+             "a later run will download it once the archive is published..."
+        result.add_issue(:no_archive, section.title, status)
+      else
+        puts "#{label} - No HLS URL, skipping..."
+        result.add_issue(:no_hls_url, section.title)
       end
     end
 
