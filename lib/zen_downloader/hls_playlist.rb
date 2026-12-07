@@ -87,6 +87,8 @@ module ZenDownloader
       SAFE_EXTENSION = /\A\.[A-Za-z0-9]{1,5}\z/
       MAP_TAG = "#EXT-X-MAP:"
       EXTINF_TAG = "#EXTINF:"
+      DISCONTINUITY_TAG = "#EXT-X-DISCONTINUITY"
+      DISCONTINUITY_LINE = /\A#EXT-X-DISCONTINUITY\s*\z/
       # Tags that apply to the next segment only, so they go with it when the
       # segment is trimmed. Every other tag (header, #EXT-X-MAP, #EXT-X-ENDLIST)
       # is kept.
@@ -103,6 +105,7 @@ module ZenDownloader
         @byte_range = false
         @ended = false
         @map_count = 0
+        @discontinuities = Set.new
         lines.each { |line| read_line(line) }
         restrict_to((0...segment_count).to_a)
       end
@@ -126,9 +129,15 @@ module ZenDownloader
         @owned_resources.select { |owned| kept?(owned) }.map(&:value)
       end
 
-      # The same playlist with every URI replaced by its local file name.
+      # The same playlist with every URI replaced by its local file name, and
+      # each segment that follows dropped ones in the middle marked as a
+      # discontinuity, so that ffmpeg expects the jump in timestamps.
       def to_local
-        @owned_lines.select { |owned| kept?(owned) }.map { |owned| "#{owned.value}\n" }.join
+        unmarked = segments_after_gaps - @discontinuities
+        @owned_lines.select { |owned| kept?(owned) }.flat_map do |owned|
+          marker = unmarked.delete?(owned.segment) ? [DISCONTINUITY_TAG] : []
+          [*marker, owned.value]
+        end.map { |line| "#{line}\n" }.join
       end
 
       # Seconds, from #EXTINF, of the segments kept.
@@ -136,23 +145,23 @@ module ZenDownloader
         kept_durations.sum.to_f
       end
 
-      # A copy keeping only the segments at these positions of this playlist.
-      def keep_segments(range)
-        dup.tap { |copy| copy.restrict_to(@kept[range] || []) }
-      end
-
       # A copy without the leading segments that end within the first
       # `seconds`. Drops nothing rather than every segment.
       def drop_leading(seconds)
-        count = segment_ends.count { |ends_at| ends_at <= seconds }
-        count == @kept.size ? self : keep_segments(count..)
+        drop_within([0..seconds])
       end
 
-      # A copy without the segments that start at or after `seconds` from the
-      # start of this playlist. Keeps everything rather than nothing.
-      def keep_starting_before(seconds)
-        count = segment_starts.count { |starts_at| starts_at < seconds }
-        count.zero? ? self : keep_segments(0...count)
+      # A copy without the segments lying entirely within one of the
+      # intervals (Ranges of seconds from the start of this playlist, as its
+      # kept segments play one after another). Drops nothing rather than
+      # every segment.
+      def drop_within(intervals)
+        dropped = segment_bounds.map do |starts_at, ends_at|
+          intervals.any? { |interval| interval.cover?(starts_at) && interval.cover?(ends_at) }
+        end
+        return self if dropped.none? || dropped.all?
+
+        dup.tap { |copy| copy.restrict_to(@kept.reject.with_index { |_, position| dropped[position] }) }
       end
 
       protected
@@ -176,13 +185,14 @@ module ZenDownloader
         @kept.map { |index| @durations[index] }
       end
 
-      def segment_ends
+      # [start, end] in seconds of each kept segment, played back to back.
+      def segment_bounds
         total = 0
-        kept_durations.map { |seconds| total += seconds }
+        kept_durations.map { |seconds| [total, total += seconds] }
       end
 
-      def segment_starts
-        [0, *segment_ends[0...-1]]
+      def segments_after_gaps
+        @kept.each_cons(2).filter_map { |previous, index| index if index > previous + 1 }.to_set
       end
 
       def read_line(line)
@@ -210,6 +220,8 @@ module ZenDownloader
           @encryption ||= method unless method == "NONE"
         elsif line.start_with?("#EXT-X-BYTERANGE")
           @byte_range = true
+        elsif line.match?(DISCONTINUITY_LINE)
+          @discontinuities << segment_count
         elsif line.start_with?("#EXT-X-ENDLIST")
           @ended = true
         end

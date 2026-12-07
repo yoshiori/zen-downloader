@@ -189,9 +189,9 @@ RSpec.describe ZenDownloader::HlsPlaylist do
         .to eq("#EXTM3U\n#EXT-X-DISCONTINUITY-SEQUENCE:2\n#EXTINF:1,\nsegment_000001.ts\n#EXT-X-ENDLIST\n")
     end
 
-    describe "#keep_segments" do
-      it "keeps only the chosen segments, the init map and the header and end tags" do
-        kept = playlist.keep_segments(1..2)
+    describe "#drop_within: what a copy keeps" do
+      it "keeps the other segments, the init map and the header and end tags" do
+        kept = playlist.drop_within([0..3, 9..10.5])
         expect(local_names(kept)).to eq(%w[init_0.mp4 segment_000001.ts segment_000002.ts])
         expect(kept.resources.map(&:url)).to include("https://cdn.example.com/vod/abc/seg-2.ts")
         expect(kept.to_local).to eq(<<~M3U8)
@@ -212,17 +212,13 @@ RSpec.describe ZenDownloader::HlsPlaylist do
       end
 
       it "drops the per-segment tags of a dropped segment" do
-        kept = playlist.keep_segments(3..3)
+        kept = playlist.drop_within([0..9])
         expect(kept.to_local).not_to include("DISCONTINUITY")
         expect(kept.to_local).not_to include("PROGRAM-DATE-TIME")
       end
 
-      it "counts positions in the already trimmed playlist" do
-        expect(local_names(playlist.keep_segments(1..).keep_segments(0..0))).to eq(%w[init_0.mp4 segment_000001.ts])
-      end
-
       it "leaves the original playlist unchanged" do
-        playlist.keep_segments(0..0)
+        playlist.drop_within([0..3])
         expect(local_names(playlist).size).to eq(5)
         expect(playlist.duration).to eq(10.5)
       end
@@ -248,24 +244,66 @@ RSpec.describe ZenDownloader::HlsPlaylist do
       end
     end
 
-    describe "#keep_starting_before" do
-      it "keeps the segments that start before the given second" do
-        expect(local_names(playlist.keep_starting_before(6.5)))
-          .to eq(%w[init_0.mp4 segment_000000.ts segment_000001.ts segment_000002.ts])
-        expect(local_names(playlist.keep_starting_before(6))).to eq(%w[init_0.mp4 segment_000000.ts segment_000001.ts])
+    describe "#drop_within: which segments and gaps" do
+      it "drops only the segments lying entirely within one of the intervals" do
+        expect(local_names(playlist.drop_within([2..7]))).to eq(%w[init_0.mp4 segment_000000.ts segment_000002.ts
+                                                                   segment_000003.ts])
+        expect(local_names(playlist.drop_within([3..6, 9..10.5]))).to eq(%w[init_0.mp4 segment_000000.ts
+                                                                            segment_000002.ts])
       end
 
-      it "keeps everything when the second is past the last segment start" do
-        expect(playlist.keep_starting_before(100).to_local).to eq(playlist.to_local)
+      it "marks the first segment after a dropped stretch in the middle as a discontinuity" do
+        kept = playlist.drop_within([6..9])
+        expect(kept.to_local).to eq(<<~M3U8)
+          #EXTM3U
+          #EXT-X-VERSION:3
+          #EXT-X-TARGETDURATION:3
+          #EXT-X-MEDIA-SEQUENCE:0
+          #EXT-X-MAP:URI="init_0.mp4"
+          #EXTINF:3.0,
+          segment_000000.ts
+          #EXTINF:3.0,
+          segment_000001.ts
+          #EXT-X-DISCONTINUITY
+          #EXTINF:1.5,
+          segment_000003.ts
+          #EXT-X-ENDLIST
+        M3U8
+        expect(kept.duration).to eq(7.5)
+        expect(local_names(kept)).to eq(%w[init_0.mp4 segment_000000.ts segment_000001.ts segment_000003.ts])
       end
 
-      it "keeps everything rather than nothing" do
-        expect(playlist.keep_starting_before(0).duration).to eq(10.5)
+      it "does not mark a discontinuity twice where the source already has one" do
+        local = playlist.drop_within([3..6]).to_local
+        expect(local.scan("#EXT-X-DISCONTINUITY").size).to eq(1)
+        expect(local).to include("segment_000000.ts\n#EXT-X-DISCONTINUITY\n#EXT-X-PROGRAM-DATE-TIME")
+      end
+
+      it "marks no discontinuity for dropped segments at the start or the end" do
+        text = "#EXTM3U\n" + 4.times.map { |i| "#EXTINF:3.0,\nseg-#{i}.ts\n" }.join + "#EXT-X-ENDLIST\n"
+        plain = described_class.parse(text, base_url)
+        expect(plain.drop_within([0..3, 9..Float::INFINITY]).to_local)
+          .to eq("#EXTM3U\n#EXTINF:3.0,\nsegment_000001.ts\n#EXTINF:3.0,\nsegment_000002.ts\n#EXT-X-ENDLIST\n")
+      end
+
+      it "marks each gap once when there are several" do
+        text = "#EXTM3U\n" + 5.times.map { |i| "#EXTINF:3.0,\nseg-#{i}.ts\n" }.join + "#EXT-X-ENDLIST\n"
+        kept = described_class.parse(text, base_url).drop_within([3..6, 9..12])
+        expect(kept.to_local.lines.map(&:chomp).grep(/DISCONTINUITY|segment_/))
+          .to eq(%w[segment_000000.ts #EXT-X-DISCONTINUITY segment_000002.ts #EXT-X-DISCONTINUITY segment_000004.ts])
       end
 
       it "counts time from the start of an already head-trimmed playlist" do
-        expect(local_names(playlist.drop_leading(3).keep_starting_before(3)))
+        expect(local_names(playlist.drop_leading(3).drop_within([3..Float::INFINITY])))
           .to eq(%w[init_0.mp4 segment_000001.ts])
+      end
+
+      it "keeps everything rather than nothing" do
+        expect(playlist.drop_within([0..Float::INFINITY]).to_local).to eq(playlist.to_local)
+      end
+
+      it "keeps everything for no intervals" do
+        expect(playlist.drop_within([]).to_local).to eq(playlist.to_local)
       end
     end
   end

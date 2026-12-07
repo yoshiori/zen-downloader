@@ -221,7 +221,7 @@ module ZenDownloader
                           "would cut more than half of the video, so the end was kept; check the recording"]
       end
 
-      [playlist.keep_starting_before(cut_at), nil]
+      [playlist.drop_within([cut_at..Float::INFINITY]), nil]
     rescue Error => e
       [playlist, "silence detection failed, so the end was kept: #{e.message}"]
     end
