@@ -90,9 +90,21 @@ only once, also when a chapter is downloaded again (a re-run opens the
 already saved materials once to recognise them).
 
 Confirmation exercises (確認テスト) and reports (確認レポート) are saved as
-`NN_<title>.json` next to the videos. Each file captures the question
+`NN_<title>_確認テスト.json` / `NN_<title>_確認レポート.json` next to the
+videos. The suffix comes from the section type, not from its title, and a
+title that only names the kind (e.g. `【確認テスト】`) is left out:
+`NN_確認テスト.json`. Each file captures the question
 statement, choices, the user's submitted answer, correctness and any
 explanation that ZEN renders for review.
+
+## Output layout
+
+Each chapter goes to `<download_dir>/<course>/NN._<title>/`. `NN` is the
+chapter's position in the course, and `<title>` is the chapter title
+without ZEN's own number (`09. `, `第1回 `), so `09. 課題資料読解８` and
+`第1回 導入、2進法` become `09._課題資料読解８` and `01._導入、2進法`. The video
+pipeline relies on this layout, whatever ZEN calls a chapter; a title with
+a number in another form is kept whole (`01._Lecture_1_…`).
 
 ## Sync finished chapters
 
@@ -108,9 +120,11 @@ finished (chapter progress status `passed`: videos watched, tests and report
 done). Chapters still in progress are left alone. For each finished chapter
 it downloads videos, reference PDFs and exercises (always all three), then
 verifies that the download reported no problems and that every video
-(`NN_<title>.mp4`) and exercise (`NN_<title>.json`) file exists and is not
+(`NN_<title>.mp4`) and exercise (`NN_<title>_確認テスト.json` etc.) file exists and is not
 empty. Only then does it write `.zen-complete.json` into the chapter
-directory, recording the course/chapter IDs and titles, the completion time
+directory, recording the course/chapter IDs and titles, the chapter's
+number and title as used for the directory (`chapter_number`,
+`chapter_display_title`), the completion time
 the number of videos and of exercise files saved, and (`unavailable_sections`)
 the titles of exercises/reports skipped because ZEN no longer serves them.
 Chapters that already have this
