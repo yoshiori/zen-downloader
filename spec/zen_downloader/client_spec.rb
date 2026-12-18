@@ -238,6 +238,34 @@ RSpec.describe ZenDownloader::Client do
     end
   end
 
+  describe "#fetch_chapter" do
+    let(:course_data) do
+      { "course" => { "id" => 1, "title" => "情報処理概論 (course)", "subject_category" => { "title" => "情報処理概論" },
+                      "chapters" => [{ "id" => 11, "title" => "第1回 導入" }, { "id" => 12, "title" => "第2回 基礎理論" }] } }
+    end
+
+    def chapter_data(id, title)
+      { "chapter" => { "id" => id, "title" => title, "sections" => [] } }
+    end
+
+    before { allow(client).to receive(:logged_in?).and_return(true) }
+
+    # The output directory is numbered by this position, not by the title.
+    it "numbers the chapter by its position in the course" do
+      allow(mock_browser).to receive(:evaluate_async).and_return(course_data, chapter_data(12, "第2回 基礎理論"))
+
+      chapter = client.fetch_chapter(1, 12)
+      expect(chapter.number).to eq(2)
+      expect(chapter.course_title).to eq("情報処理概論")
+    end
+
+    it "fails when the course does not list the chapter" do
+      allow(mock_browser).to receive(:evaluate_async).and_return(course_data, chapter_data(99, "番外編"))
+
+      expect { client.fetch_chapter(1, 99) }.to raise_error(ZenDownloader::Error, /99/)
+    end
+  end
+
   describe "#fetch_my_courses" do
     def course_entry(id)
       { "id" => id, "type" => "zen_univ", "title" => "Course #{id}", "selected" => true,

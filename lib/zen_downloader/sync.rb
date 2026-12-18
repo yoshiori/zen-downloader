@@ -12,7 +12,8 @@ module ZenDownloader
     # Contract with the video pipeline: it only picks up chapter directories
     # that contain this file. Do not rename or move it.
     MARKER_FILENAME = ".zen-complete.json"
-    MARKER_SCHEMA_VERSION = 1
+    # 2 added chapter_number and chapter_display_title.
+    MARKER_SCHEMA_VERSION = 2
 
     Failure = Struct.new(:label, :reason)
 
@@ -62,13 +63,13 @@ module ZenDownloader
       course = @client.fetch_course(enrolled.id)
       @out.puts "Course: #{OutputLayout.sanitize_filename(course.title)}" if dry_run
 
-      course.chapters.each do |info|
+      course.chapters.each.with_index(1) do |info, number|
         unless info.progress.passed?
           report.not_passed += 1
           next
         end
 
-        dir = OutputLayout.chapter_dir(@output_dir, course.title, info.title)
+        dir = OutputLayout.chapter_dir(@output_dir, course.title, number, info.title)
         if File.exist?(File.join(dir, MARKER_FILENAME))
           report.already_complete += 1
         elsif dry_run
@@ -87,7 +88,7 @@ module ZenDownloader
       @out.puts "\n[Sync] #{label}"
 
       chapter = @client.fetch_chapter(course.id, info.id)
-      fetched_dir = OutputLayout.chapter_dir(@output_dir, chapter.course_title, chapter.title)
+      fetched_dir = OutputLayout.chapter_dir(@output_dir, chapter.course_title, chapter.number, chapter.title)
       unless fetched_dir == dir
         raise Error, "Chapter directory mismatch: the course lists #{dir} but the chapter API gives #{fetched_dir}. " \
                      "Rename the directory or update the sync to follow the new title."
@@ -132,7 +133,7 @@ module ZenDownloader
     end
 
     def exercise_files(chapter)
-      chapter.exercise_sections.each_with_index.map { |s, i| [s, OutputLayout.exercise_filename(i + 1, s.title)] }
+      chapter.exercise_sections.each_with_index.map { |s, i| [s, OutputLayout.exercise_filename(i + 1, s.title, s.resource_type)] }
     end
 
     # Exercise/report sections of this passed chapter that ZEN has closed
@@ -153,6 +154,8 @@ module ZenDownloader
         chapter_id: chapter.id,
         course_title: chapter.course_title,
         chapter_title: chapter.title,
+        chapter_number: chapter.number,
+        chapter_display_title: OutputLayout.display_title(chapter.title),
         completed_at: @clock.call.iso8601,
         video_count: chapter.video_sections.length,
         # Exercise files on disk; the closed sections are listed instead.

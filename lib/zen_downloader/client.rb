@@ -106,7 +106,7 @@ module ZenDownloader
       course_title = course.dig("subject_category", "title") || course["title"]
 
       data = fetch_api("/v2/material/courses/#{course_id}/chapters/#{chapter_id}?revision=1")
-      Chapter.new(data, course_id, course_title)
+      Chapter.new(data, course_id, course_title, number: chapter_number(course, data["chapter"]["id"]))
     end
 
     # Memoized: a movie is fetched once per run even though both the video
@@ -283,6 +283,15 @@ module ZenDownloader
     end
 
     private
+
+    # The chapter's position in the course listing names its directory.
+    def chapter_number(course, chapter_id)
+      index = Array(course["chapters"]).index { |c| c["id"].to_s == chapter_id.to_s }
+      return index + 1 if index
+
+      raise Error, "Chapter #{chapter_id} is not listed in course #{course['id']}, so its number is unknown. " \
+                   "Download it through the course URL, or check that the chapter URL belongs to that course."
+    end
 
     def ensure_logged_in
       return if logged_in?
@@ -606,11 +615,13 @@ module ZenDownloader
   end
 
   class Chapter
-    attr_reader :id, :title, :course_id, :course_title, :sections
+    # number: 1-based position of the chapter in its course.
+    attr_reader :id, :title, :course_id, :course_title, :number, :sections
 
-    def initialize(data, course_id, course_title = nil)
+    def initialize(data, course_id, course_title = nil, number: nil)
       @course_id = course_id
       @course_title = course_title
+      @number = number
       @data = data
       chapter = data["chapter"]
       @id = chapter["id"]

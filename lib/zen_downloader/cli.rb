@@ -226,7 +226,7 @@ module ZenDownloader
                                  trim_lessons: options.fetch(:trim_lessons, true))
       result = ChapterDownloadResult.new(chapter_id: chapter.id, chapter_title: chapter.title)
 
-      chapter_dir = OutputLayout.chapter_dir(output_dir, chapter.course_title, chapter.title)
+      chapter_dir = OutputLayout.chapter_dir(output_dir, chapter.course_title, chapter.number, chapter.title)
       FileUtils.mkdir_p(chapter_dir)
 
       puts "Chapter: #{chapter.title}"
@@ -427,7 +427,7 @@ module ZenDownloader
       puts "Saving confirmation exercises as JSON..."
       sections.each_with_index do |section, i|
         label = "[#{i + 1}/#{sections.length}] #{section.title}"
-        filename = OutputLayout.exercise_filename(i + 1, section.title)
+        filename = OutputLayout.exercise_filename(i + 1, section.title, section.resource_type)
         output_path = File.join(chapter_dir, filename)
 
         if File.exist?(output_path)

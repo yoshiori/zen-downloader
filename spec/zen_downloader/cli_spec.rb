@@ -142,9 +142,9 @@ describe "exercises the service no longer serves" do
 
   it "keeps an already saved file as before" do
     Dir.mktmpdir do |dir|
-      File.write(File.join(dir, "01_Quiz.json"), "{}")
+      File.write(File.join(dir, "01_Quiz_確認テスト.json"), "{}")
       expect { cli.send(:download_exercises, client, chapter, dir, result) }
-        .to output(/01_Quiz.json already exists, skipping/).to_stdout
+        .to output(/01_Quiz_確認テスト.json already exists, skipping/).to_stdout
     end
   end
 end
@@ -156,7 +156,7 @@ end
     let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
 
     def chapter_with(*sections)
-      ZenDownloader::Chapter.new({ "chapter" => { "id" => "ch", "title" => "Ch", "sections" => sections } }, "c", "Course")
+      ZenDownloader::Chapter.new({ "chapter" => { "id" => "ch", "title" => "Ch", "sections" => sections } }, "c", "Course", number: 1)
     end
 
     def lesson(hls_url:, broadcast_status: "archive", length: 5400)
@@ -278,7 +278,7 @@ end
     let(:result) { ZenDownloader::ChapterDownloadResult.new(chapter_id: "ch", chapter_title: "Ch") }
 
     def chapter_with(*sections)
-      ZenDownloader::Chapter.new({ "chapter" => { "id" => "ch", "title" => "Ch", "sections" => sections } }, "c", "Course")
+      ZenDownloader::Chapter.new({ "chapter" => { "id" => "ch", "title" => "Ch", "sections" => sections } }, "c", "Course", number: 1)
     end
 
     it "records a failed video download" do
